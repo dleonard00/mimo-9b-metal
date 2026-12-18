@@ -10,17 +10,28 @@ HOST="${HOST:-${MIMO9B_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO9B_PORT:-8117}}"
 MAX_CTX="${MAX_CTX:-${MIMO9B_MAX_CTX:-32768}}"
 MODEL_NAME="${MODEL_NAME:-${MIMO9B_MODEL_NAME:-mimo-v2.6-distill-qwen-9b}}"
-MODEL_DIR="${MODEL_DIR:-${MIMO9B_MODEL_DIR:-$HOME/models/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit}}"
+detect_dir() {
+  for p in "$@"; do
+    if [[ -n "$p" && -d "$p" ]]; then echo "$p"; return 0; fi
+  done
+  echo "$1"
+}
 
-DEFAULT_DRAFT_DIR="$HOME/models/z-lab/Qwen3.5-9B-DFlash"
+if [[ -n "${MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$MODEL_DIR"
+elif [[ -n "${MIMO9B_MODEL_DIR:-}" ]]; then
+  MODEL_DIR="$MIMO9B_MODEL_DIR"
+else
+  MODEL_DIR="$(detect_dir     "$HOME/apps/ai/models/mlx-serve/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit"     "$HOME/apps/ai/models/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit"     "/Users/Shared/ai/models/mlx-serve/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit"     "$HOME/models/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit")"
+fi
+
 if [[ -n "${DRAFT_DIR:-}" ]]; then
   DFLASH_DIR="$DRAFT_DIR"
 elif [[ -n "${MIMO9B_DFLASH_DIR:-}" ]]; then
   DFLASH_DIR="$MIMO9B_DFLASH_DIR"
-elif [[ -d "$DEFAULT_DRAFT_DIR" ]]; then
-  DFLASH_DIR="$DEFAULT_DRAFT_DIR"
 else
-  DFLASH_DIR=""
+  DFLASH_DIR="$(detect_dir     "$HOME/apps/ai/models/z-lab/Qwen3.5-9B-DFlash"     "/Users/Shared/ai/models/z-lab/Qwen3.5-9B-DFlash"     "$HOME/models/z-lab/Qwen3.5-9B-DFlash")"
+  [[ -d "$DFLASH_DIR" ]] || DFLASH_DIR=""
 fi
 
 if [[ -n "${PYTHON_BIN:-}" ]]; then
@@ -91,7 +102,7 @@ GPU_CORES="$(ioreg -rc AGXAccelerator -d 2 2>/dev/null | awk -F= '/"gpu-core-cou
 if [[ "${GPU_CORES:-0}" -ge 60 ]]; then
   DEF_SW=6; DEF_SN=6; DEF_BM=32
 else
-  DEF_SW=2; DEF_SN=4; DEF_BM=16
+  DEF_SW=4; DEF_SN=6; DEF_BM=16
 fi
 
 # Tuned defaults (Move 37 R3 Winner: Coalesced Q4_0 BK=128 DFlash + Fused Split-K GU+SiLU + 4-Branch Caterpillar Tree + m16 c4 Draft + Deferred Prefill Ingest)

@@ -10,6 +10,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace mimo9b {
 
@@ -116,22 +119,27 @@ public:
     bool     use_mtp_      = true;
     bool     use_dflash_   = true;
     bool     use_hnax_     = true;
-    uint32_t splitk_wide_  = 2;
-    uint32_t splitk_narrow_= 4;
+    uint32_t splitk_wide_  = 4;
+    uint32_t splitk_narrow_= 6;
     uint32_t bk128_max_m_  = 16;
     uint32_t c4_max_b_     = 16;
-    uint32_t max_tree_br_  = 4; // Move 37 R3: General 4-Branch Caterpillar Speculative Tree (1=linear, 2..4=tree!)
+    uint32_t max_tree_br_  = 4; // Move 37 R3/R4: General 4-Branch Caterpillar Speculative Tree (1=linear, 2..4=tree!)
     bool     c4_draft_m16_ = true; // Keep c4 DFlash B_tot <= 16 (m16 tile -> -1.44ms/cycle!)
-    // Online self-calibrating timing tables (Move 37 R3 M5 Max curve; auto-scales on M5 Ultra!)
-    float    t_c1_ver_ema[17] = {0.0f, 9.29f, 9.45f, 9.65f, 9.79f, 11.15f, 12.49f, 13.85f, 15.32f,
-                                 15.55f, 15.75f, 15.95f, 16.12f, 16.26f, 16.38f, 16.49f, 16.60f};
+    // Online self-calibrating timing tables (Move 37 R4 M5 Max curve; auto-scales on M5 Ultra!)
+    float    t_c1_ver_ema[17] = {0.0f, 9.28f, 9.31f, 9.63f, 9.81f, 9.93f, 11.22f, 12.76f, 14.14f,
+                                 14.29f, 14.40f, 14.54f, 14.68f, 14.81f, 14.93f, 15.08f, 15.22f};
     bool     t_c1_ver_scaled  = false;
-    float    t_c1_draft_ema   = 3.46f;
-    float    t_c1_rb_ema      = 0.55f;
-    float    t_b_m16_ema      = 16.50f;
-    float    t_b_m32_ema      = 22.65f;
+    float    t_c1_draft_ema   = 3.21f;
+    float    t_c1_rb_ema      = 0.48f;
+    float    t_b_m16_ema      = 15.22f;
+    float    t_b_m32_ema      = 21.10f;
     bool     t_b_ver_scaled   = false;
-    float    t_b_draft_ema    = 3.60f;
+    float    t_b_draft_ema    = 3.18f;
+
+    static inline void ensure_worker_qos() {
+        thread_local bool pinned = false;
+        if (!pinned) { mm_set_qos_interactive(); pinned = true; }
+    }
     struct VarSlotLayout {
         bool     enabled = false;
         uint32_t n_streams = 1;
@@ -163,12 +171,16 @@ public:
     MMPipeline* p_gdn_gb           = nullptr;
     MMPipeline* p_gdn_rec          = nullptr;
     MMPipeline* p_gdn_rec_4dv      = nullptr;
+    MMPipeline* p_gdn_wy_s1        = nullptr;
+    MMPipeline* p_gdn_wy_s2        = nullptr;
     MMPipeline* p_gdn_save_x       = nullptr;
     MMPipeline* p_gdn_conv_commit  = nullptr;
     MMPipeline* p_gdn_ng           = nullptr;
     MMPipeline* p_fa_prep          = nullptr;
     MMPipeline* p_fa_dec           = nullptr;
     MMPipeline* p_fa_pf_nax        = nullptr;
+    MMPipeline* p_fa_pf_sk_nax     = nullptr;
+    MMPipeline* p_fa_pf_sk_red     = nullptr;
     MMPipeline* p_mtp_norm_cat     = nullptr;
     MMPipeline* p_q8_mb            = nullptr;
     MMPipeline* p_q8_nax_m8        = nullptr;
@@ -190,6 +202,7 @@ public:
     MMPipeline* p_df_kv_ingest_bat = nullptr;
     MMPipeline* p_df_blk_prep      = nullptr;
     MMPipeline* p_df_sdpa          = nullptr;
+    MMPipeline* p_df_sdpa_gqa4     = nullptr;
     MMPipeline* p_df_gather_pred   = nullptr;
     MMPipeline* p_bf16_to_half     = nullptr;
     MMPipeline* p_copy_bf16        = nullptr;
@@ -294,13 +307,13 @@ public:
         dp(p_gemv_mlx4); dp(p_gemv_mlx4_b1);
         dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m16); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m128); dp(p_gemm_mlx4_m128n128); dp(p_gemv_mlx4_g64_mb);
         dp(p_mlp_gu_b1); dp(p_silu_rows);
-        dp(p_gdn_conv); dp(p_gdn_conv_pf); dp(p_gdn_gb); dp(p_gdn_rec); dp(p_gdn_rec_4dv); dp(p_gdn_save_x); dp(p_gdn_conv_commit); dp(p_gdn_ng);
-        dp(p_fa_prep); dp(p_fa_dec); dp(p_fa_pf_nax);
+        dp(p_gdn_conv); dp(p_gdn_conv_pf); dp(p_gdn_gb); dp(p_gdn_rec); dp(p_gdn_rec_4dv); dp(p_gdn_wy_s1); dp(p_gdn_wy_s2); dp(p_gdn_save_x); dp(p_gdn_conv_commit); dp(p_gdn_ng);
+        dp(p_fa_prep); dp(p_fa_dec); dp(p_fa_pf_nax); dp(p_fa_pf_sk_nax); dp(p_fa_pf_sk_red);
         dp(p_mtp_norm_cat); dp(p_q8_mb); dp(p_q8_nax_m8); dp(p_q8_nax_m16); dp(p_q8_nax_m32);
         dp(p_argmax_s1); dp(p_argmax_s2);
         dp(p_draft_lm); dp(p_draft_arg2); dp(p_draft_lm_nax_m8); dp(p_draft_lm_nax_m16); dp(p_draft_arg2_batch); dp(p_draft_lm_nax_m32);
         dp(p_topk16_s1); dp(p_topk16_s2); dp(p_df_concat8); dp(p_df_concat8_gather);
-        dp(p_df_kv_ingest); dp(p_df_kv_ingest_bat); dp(p_df_blk_prep); dp(p_df_sdpa); dp(p_df_gather_pred);
+        dp(p_df_kv_ingest); dp(p_df_kv_ingest_bat); dp(p_df_blk_prep); dp(p_df_sdpa); dp(p_df_sdpa_gqa4); dp(p_df_gather_pred);
         dp(p_bf16_to_half); dp(p_copy_bf16); dp(p_rms_norm_h16); dp(p_silu_rows_h16); dp(p_gdn_ng_h16); dp(p_fa_dec_h16); dp(p_mlx4_hnax_m8); dp(p_mlx4_hnax_m16); dp(p_mlx4_hnax_m32); dp(p_mlx4_hnax_m64); dp(p_mlx4_hnax_m128);
         dp(p_mlx4_hnax_sk_m8); dp(p_mlx4_hnax_sk_m16); dp(p_mlx4_hnax_sk_m32); dp(p_splitk_reduce);
         dp(p_gemv_mlx4_h_16e); dp(p_mlx4_bn32_bk128_sk_m8); dp(p_mlx4_bn32_bk128_sk_m16); dp(p_mlx4_bn32_bk128_sk_m32);
@@ -372,12 +385,16 @@ public:
         p_gdn_gb           = mk("gdn_precompute_gb");
         p_gdn_rec          = mk("gdn_recurrence_f32");
         p_gdn_rec_4dv      = mk("gdn_recurrence_f32_4dv");
+        p_gdn_wy_s1        = mk("gdn_wy_stage1_c32");
+        p_gdn_wy_s2        = mk("gdn_wy_stage2_c32");
         p_gdn_save_x       = mk("gdn_save_conv_x");
         p_gdn_conv_commit  = mk("gdn_conv_commit_prefix");
         p_gdn_ng           = mk("gdn_norm_gate");
         p_fa_prep          = mk("fa_qkv_norm_rope_kv_write");
         p_fa_dec           = mk("fa_gqa_decode_sdpa_gate");
         p_fa_pf_nax        = mk("fa_gqa_prefill_nax_gate");
+        p_fa_pf_sk_nax     = mk("fa_gqa_prefill_splitkv_nax");
+        p_fa_pf_sk_red     = mk("fa_gqa_prefill_splitkv_reduce_gate");
         p_mtp_norm_cat     = mk("mtp_norm_concat_bf16");
         p_q8_mb            = mk("gemv_q8_mb");
         p_q8_nax_m8        = mk("gemm_q8_nax_m8");
@@ -399,6 +416,7 @@ public:
         p_df_kv_ingest_bat = mk("dflash_kv_ingest_ring_batch");
         p_df_blk_prep      = mk("dflash_blk_qk_norm_rope");
         p_df_sdpa          = mk("dflash_noncausal_sdpa");
+        p_df_sdpa_gqa4     = mk("dflash_noncausal_sdpa_gqa4");
         p_df_gather_pred   = mk("dflash_gather_pred");
         p_bf16_to_half     = mk("bf16_to_half_vec");
         p_copy_bf16        = mk("copy_bf16_vec");
@@ -666,14 +684,12 @@ public:
         //   - N > 4096 (QKV, GU): 8KB BN=32 BK=128 (sk=2)
         if (M <= 32 && L.K >= 4096u && (L.K % 128u == 0u)) {
             bool is_narrow = (L.N <= 4096u);
-            uint32_t sk = is_narrow ? ((L.K >= 32768u) ? 8u : splitk_narrow_) : splitk_wide_;
+            uint32_t sk = is_narrow ? ((L.K >= 12288u) ? 8u : splitk_narrow_) : splitk_wide_;
             if (sk >= 1u) {
                 struct { uint32_t M, N, K, flags, split_k; } sp{M, L.N, L.K, flags, sk};
                 uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
-                MMPipeline* pl = is_narrow
-                    ? ((M <= 8) ? p_q4_bn64_sk_m8 : ((M <= 16) ? p_q4_bn64_sk_m16 : p_q4_bn64_sk_m32))
-                    : ((M <= 8) ? p_q4_bn32_sk_m8 : ((M <= 16) ? p_q4_bn32_sk_m16 : p_q4_bn32_sk_m32));
-                uint32_t gx = is_narrow ? ((L.N + 63u) >> 6) : ((L.N + 31u) >> 5);
+                MMPipeline* pl = (M <= 8) ? p_q4_bn32_sk_m8 : ((M <= 16) ? p_q4_bn32_sk_m16 : p_q4_bn32_sk_m32);
+                uint32_t gx = (L.N + 31u) >> 5;
                 mm_enc_set_pipeline(ctx_, pl);
                 mm_argtable_set_addr(at_, 0, xh_addr);
                 mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
@@ -812,19 +828,12 @@ public:
             //    - 4096 < N <= 24576 (mlp_gu/gdn_in/fa_qkv): BN32_BK128 sk=2 (8KB smW!)
             if (M <= bk128_max_m_ && L.N <= 24576u && L.K >= 4096u) {
                 bool is_narrow = (L.N <= 4096u);
-                uint32_t sk = is_narrow ? splitk_narrow_ : splitk_wide_;
+                uint32_t sk = is_narrow ? ((L.K >= 12288u) ? 8u : splitk_narrow_) : splitk_wide_;
                 if (sk >= 1u) {
                     struct { uint32_t M, N, K, flags, split_k; } sp{M, L.N, L.K, flags, sk};
                     uint64_t spa = mm_push_constants(ctx_, &sp, sizeof(sp));
-                    MMPipeline* pl = nullptr;
-                    uint32_t gx = 0u;
-                    if (is_narrow) {
-                        pl = (M <= 8) ? p_mlx4_bn64_bk128_sk_m8 : ((M <= 16) ? p_mlx4_bn64_bk128_sk_m16 : p_mlx4_bn64_bk128_sk_m32);
-                        gx = (L.N + 63u) >> 6;
-                    } else {
-                        pl = (M <= 8) ? p_mlx4_bn32_bk128_sk_m8 : ((M <= 16) ? p_mlx4_bn32_bk128_sk_m16 : p_mlx4_bn32_bk128_sk_m32);
-                        gx = (L.N + 31u) >> 5;
-                    }
+                    MMPipeline* pl = (M <= 8) ? p_mlx4_bn32_bk128_sk_m8 : ((M <= 16) ? p_mlx4_bn32_bk128_sk_m16 : p_mlx4_bn32_bk128_sk_m32);
+                    uint32_t gx = (L.N + 31u) >> 5;
                     mm_enc_set_pipeline(ctx_, pl);
                     mm_argtable_set_addr(at_, 0, xh_addr);
                     mm_argtable_set_addr(at_, 1, L.w.gpu_addr);
@@ -1064,15 +1073,44 @@ public:
                  max_ctx_, slot_stride, 0.0625f, tree_base_pos, {0,0,0,0,0,0,0,0}};
             if (tree_mask_p) std::memcpy(ap.tree_mask_p, tree_mask_p, 8u * sizeof(uint32_t));
             if (is_prefill) {
-                mm_enc_set_pipeline(ctx_, p_fa_pf_nax);
-                mm_argtable_set_addr(at_, 0, sc_fa_q.gpu_addr);
-                mm_argtable_set_addr(at_, 1, sc_fa_gate.gpu_addr);
-                mm_argtable_set_addr(at_, 2, k_cache.gpu_addr);
-                mm_argtable_set_addr(at_, 3, v_cache.gpu_addr);
-                mm_argtable_set_addr(at_, 4, sc_attn_out.gpu_addr);
-                mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
-                mm_enc_set_argtable(ctx_, at_);
-                mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS, (B + 31u) >> 5, 1, 128, 1, 1);
+                uint32_t kv_end = start_pos + B;
+                if (B >= 2u && B <= 128u && kv_end >= 2048u) {
+                    // Move 37 R4 Wave 3: Zero-RSS Split-KV NAX FlashPrefill (aliases sc_mlp_gu -> 0 extra RAM!)
+                    uint32_t NK = std::min<uint32_t>(16u, std::max<uint32_t>(4u, kv_end / 1024u));
+                    ap.tree_base_pos = NK;
+                    uint64_t apa = mm_push_constants(ctx_, &ap, sizeof(ap));
+                    uint64_t part_o  = sc_mlp_gu.gpu_addr;
+                    uint64_t part_ml = sc_mlp_gu.gpu_addr + (64ull << 20);
+                    mm_enc_set_pipeline(ctx_, p_fa_pf_sk_nax);
+                    mm_argtable_set_addr(at_, 0, sc_fa_q.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, k_cache.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, v_cache.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, part_o);
+                    mm_argtable_set_addr(at_, 4, part_ml);
+                    mm_argtable_set_addr(at_, 5, apa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS, (B + 31u) >> 5, NK, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+
+                    mm_enc_set_pipeline(ctx_, p_fa_pf_sk_red);
+                    mm_argtable_set_addr(at_, 0, part_o);
+                    mm_argtable_set_addr(at_, 1, part_ml);
+                    mm_argtable_set_addr(at_, 2, sc_fa_gate.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, sc_attn_out.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, apa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS, B, 1, 128, 1, 1);
+                } else {
+                    mm_enc_set_pipeline(ctx_, p_fa_pf_nax);
+                    mm_argtable_set_addr(at_, 0, sc_fa_q.gpu_addr);
+                    mm_argtable_set_addr(at_, 1, sc_fa_gate.gpu_addr);
+                    mm_argtable_set_addr(at_, 2, k_cache.gpu_addr);
+                    mm_argtable_set_addr(at_, 3, v_cache.gpu_addr);
+                    mm_argtable_set_addr(at_, 4, sc_attn_out.gpu_addr);
+                    mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS, (B + 31u) >> 5, 1, 128, 1, 1);
+                }
             } else {
                 mm_enc_set_pipeline(ctx_, use_half ? p_fa_dec_h16 : p_fa_dec);
                 mm_argtable_set_addr(at_, 0, sc_fa_q.gpu_addr);
@@ -1127,7 +1165,7 @@ public:
                     B, toks_per_slot, slot, 0u, in_buf_mask, out_buf_mask, MAX_SLOTS,
                     Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_IN_ALL_DIM,
                     3u * Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_V_HEADS * 128u * 128u,
-                    Mimo9BConfig::RMS_EPS, use_var ? 1u : 0u,
+                    Mimo9BConfig::RMS_EPS, (use_var ? 1u : 0u) | (save_ver_gdn ? 2u : 0u),
                     {use_var ? var_lay->off[0] : 0u, use_var ? var_lay->off[1] : 0u, use_var ? var_lay->off[2] : 0u, use_var ? var_lay->off[3] : 0u},
                     {use_var ? var_lay->cnt[0] : 0u, use_var ? var_lay->cnt[1] : 0u, use_var ? var_lay->cnt[2] : 0u, use_var ? var_lay->cnt[3] : 0u},
                     tree_fork_pack, tree_start_pack, {0,0,0,0}
@@ -1138,15 +1176,6 @@ public:
                 uint64_t k_dst  = save_ver_gdn ? ver_gdn_k[gi].gpu_addr  : sc_gdn_k.gpu_addr;
                 uint64_t v_dst  = save_ver_gdn ? ver_gdn_v[gi].gpu_addr  : sc_gdn_v.gpu_addr;
                 uint64_t gb_dst = save_ver_gdn ? ver_gdn_gb[gi].gpu_addr : sc_gdn_gb.gpu_addr;
-
-                if (save_ver_gdn) {
-                    mm_enc_set_pipeline(ctx_, p_gdn_save_x);
-                    mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
-                    mm_argtable_set_addr(at_, 1, ver_gdn_x[gi].gpu_addr);
-                    mm_argtable_set_addr(at_, 2, gpa);
-                    mm_enc_set_argtable(ctx_, at_);
-                    mm_enc_dispatch_tg(ctx_, (Mimo9BConfig::GDN_CONV_DIM + 255u) >> 8, B, 1, 256, 1, 1);
-                }
 
                 uint32_t n_streams = use_var ? var_lay->n_streams : (B / toks_per_slot);
                 bool use_par_conv = (is_prefill && B >= 64u && n_streams == 1u && !save_ver_gdn && !use_var);
@@ -1173,6 +1202,7 @@ public:
                     mm_argtable_set_addr(at_, 6, k_dst);
                     mm_argtable_set_addr(at_, 7, v_dst);
                     mm_argtable_set_addr(at_, 8, gpa);
+                    mm_argtable_set_addr(at_, 9, ver_gdn_x[gi].gpu_addr);
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, 64, n_streams, 1, 128, 1, 1);
                 }
@@ -1193,19 +1223,66 @@ public:
                                     gdn_conv[gi].buf, gdn_conv[gi].offset + out_slot * conv_s, conv_s);
                 }
 
-                mm_enc_set_pipeline(ctx_, has_tree ? p_gdn_rec : p_gdn_rec_4dv);
-                mm_argtable_set_addr(at_, 0, q_dst);
-                mm_argtable_set_addr(at_, 1, k_dst);
-                mm_argtable_set_addr(at_, 2, v_dst);
-                mm_argtable_set_addr(at_, 3, gb_dst);
-                mm_argtable_set_addr(at_, 4, gdn_ssm[gi].gpu_addr);
-                mm_argtable_set_addr(at_, 5, gdn_ssm[gi].gpu_addr);
-                mm_argtable_set_addr(at_, 6, sc_slot_ids.gpu_addr);
-                mm_argtable_set_addr(at_, 7, sc_gdn_y.gpu_addr);
-                mm_argtable_set_addr(at_, 8, gpa);
-                mm_enc_set_argtable(ctx_, at_);
-                mm_enc_dispatch_tg(ctx_, Mimo9BConfig::GDN_V_HEADS, has_tree ? 32u : 8u, n_streams, 128, 1, 1);
-                mm_enc_barrier(ctx_);
+                if (use_par_conv) {
+                    // Move 37 R4: Ultra-Lean Direct-Tensor Chunked WY NAX GDN (C=32, aliases sc_mlp_gu = 96 MiB -> 0 extra RAM!)
+                    uint32_t nc = (B + 31u) >> 5;
+                    uint64_t ch_b = (uint64_t)nc * 32ull * 4096ull * 2ull;
+                    uint64_t p_b  = (uint64_t)nc * 32ull * 1024ull * 2ull;
+                    uint64_t wy_w  = sc_mlp_gu.gpu_addr;
+                    uint64_t wy_u  = wy_w  + ch_b;
+                    uint64_t wy_qs = wy_u  + ch_b;
+                    uint64_t wy_ks = wy_qs + ch_b;
+                    uint64_t wy_p  = wy_ks + ch_b;
+                    uint64_t wy_ge = wy_p  + p_b;
+                    struct { uint32_t B, num_chunks, slot, in_buf_mask, out_buf_mask, max_slots, ssm_stride; } wyp{
+                        B, nc, slot, in_buf_mask, out_buf_mask, MAX_SLOTS, Mimo9BConfig::GDN_V_HEADS * 128u * 128u};
+                    uint64_t wypa = mm_push_constants(ctx_, &wyp, sizeof(wyp));
+
+                    mm_enc_set_pipeline(ctx_, p_gdn_wy_s1);
+                    mm_argtable_set_addr(at_, 0, q_dst);
+                    mm_argtable_set_addr(at_, 1, k_dst);
+                    mm_argtable_set_addr(at_, 2, v_dst);
+                    mm_argtable_set_addr(at_, 3, gb_dst);
+                    mm_argtable_set_addr(at_, 4, wy_w);
+                    mm_argtable_set_addr(at_, 5, wy_u);
+                    mm_argtable_set_addr(at_, 6, wy_qs);
+                    mm_argtable_set_addr(at_, 7, wy_ks);
+                    mm_argtable_set_addr(at_, 8, wy_p);
+                    mm_argtable_set_addr(at_, 9, wy_ge);
+                    mm_argtable_set_addr(at_, 10, wypa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Mimo9BConfig::GDN_V_HEADS, nc, 1, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+
+                    mm_enc_set_pipeline(ctx_, p_gdn_wy_s2);
+                    mm_argtable_set_addr(at_, 0, wy_w);
+                    mm_argtable_set_addr(at_, 1, wy_u);
+                    mm_argtable_set_addr(at_, 2, wy_qs);
+                    mm_argtable_set_addr(at_, 3, wy_ks);
+                    mm_argtable_set_addr(at_, 4, wy_p);
+                    mm_argtable_set_addr(at_, 5, wy_ge);
+                    mm_argtable_set_addr(at_, 6, gdn_ssm[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 7, gdn_ssm[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 8, sc_gdn_y.gpu_addr);
+                    mm_argtable_set_addr(at_, 9, wypa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Mimo9BConfig::GDN_V_HEADS, 4u, 1, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+                } else {
+                    mm_enc_set_pipeline(ctx_, has_tree ? p_gdn_rec : p_gdn_rec_4dv);
+                    mm_argtable_set_addr(at_, 0, q_dst);
+                    mm_argtable_set_addr(at_, 1, k_dst);
+                    mm_argtable_set_addr(at_, 2, v_dst);
+                    mm_argtable_set_addr(at_, 3, gb_dst);
+                    mm_argtable_set_addr(at_, 4, gdn_ssm[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 5, gdn_ssm[gi].gpu_addr);
+                    mm_argtable_set_addr(at_, 6, sc_slot_ids.gpu_addr);
+                    mm_argtable_set_addr(at_, 7, sc_gdn_y.gpu_addr);
+                    mm_argtable_set_addr(at_, 8, gpa);
+                    mm_enc_set_argtable(ctx_, at_);
+                    mm_enc_dispatch_tg(ctx_, Mimo9BConfig::GDN_V_HEADS, has_tree ? 32u : 8u, n_streams, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
 
                 mm_enc_set_pipeline(ctx_, use_half ? p_gdn_ng_h16 : p_gdn_ng);
                 mm_argtable_set_addr(at_, 0, sc_gdn_y.gpu_addr);
@@ -1503,7 +1580,7 @@ public:
             mm_enc_dispatch_tg(ctx_, Mimo9BConfig::DF_Q_HEADS + Mimo9BConfig::DF_KV_HEADS, B_tot, 1, 128, 1, 1);
             mm_enc_barrier(ctx_);
 
-            mm_enc_set_pipeline(ctx_, p_df_sdpa);
+            mm_enc_set_pipeline(ctx_, p_df_sdpa_gqa4);
             mm_argtable_set_addr(at_, 0, sc_df_q.gpu_addr);
             mm_argtable_set_addr(at_, 1, sc_df_k.gpu_addr);
             mm_argtable_set_addr(at_, 2, sc_df_v.gpu_addr);
@@ -1514,7 +1591,7 @@ public:
             mm_argtable_set_addr(at_, 7, sc_df_ao.gpu_addr);
             mm_argtable_set_addr(at_, 8, sdpa);
             mm_enc_set_argtable(ctx_, at_);
-            mm_enc_dispatch_tg(ctx_, Mimo9BConfig::DF_Q_HEADS, B_tot, 1, 128, 1, 1);
+            mm_enc_dispatch_tg(ctx_, Mimo9BConfig::DF_KV_HEADS, B_tot, 1, 128, 1, 1);
             mm_enc_barrier(ctx_);
 
             enc_q4_linear(dl.o_proj, sc_df_ao.gpu_addr, sc_df_x.gpu_addr, sc_df_x.gpu_addr, B_tot, 3u, true, df_half);
@@ -1731,25 +1808,47 @@ public:
     }
 
     // ---- Sampling & Lossless Rejection Helpers ----
-    static FilteredDist build_filtered_dist(const float* logits, uint32_t V, float temp, int32_t top_k, float top_p) {
+    static FilteredDist build_filtered_dist(const float* logits, uint32_t V, float temp, int32_t top_k, float top_p, int32_t known_argmax = -1) {
         FilteredDist d;
-        float m0 = -1e38f, m1 = -1e38f, m2 = -1e38f, m3 = -1e38f;
-        uint32_t i = 0;
-        for (; i + 4u <= V; i += 4u) {
-            m0 = std::max(m0, logits[i]);
-            m1 = std::max(m1, logits[i + 1u]);
-            m2 = std::max(m2, logits[i + 2u]);
-            m3 = std::max(m3, logits[i + 3u]);
+        float max_v = -1e38f;
+        if (known_argmax >= 0 && (uint32_t)known_argmax < V) {
+            max_v = logits[known_argmax];
+        } else {
+            uint32_t i = 0;
+#if defined(__aarch64__)
+            float32x4_t vm0 = vdupq_n_f32(-1e38f), vm1 = vm0, vm2 = vm0, vm3 = vm0;
+            for (; i + 16u <= V; i += 16u) {
+                vm0 = vmaxq_f32(vm0, vld1q_f32(logits + i));
+                vm1 = vmaxq_f32(vm1, vld1q_f32(logits + i + 4u));
+                vm2 = vmaxq_f32(vm2, vld1q_f32(logits + i + 8u));
+                vm3 = vmaxq_f32(vm3, vld1q_f32(logits + i + 12u));
+            }
+            max_v = vmaxvq_f32(vmaxq_f32(vmaxq_f32(vm0, vm1), vmaxq_f32(vm2, vm3)));
+#endif
+            for (; i < V; ++i) if (logits[i] > max_v) max_v = logits[i];
         }
-        float max_v = std::max(std::max(m0, m1), std::max(m2, m3));
-        for (; i < V; ++i) if (logits[i] > max_v) max_v = logits[i];
         float inv_t = 1.0f / std::max(temp, 1e-4f);
         uint32_t k_lim = (top_k > 0 && (uint32_t)top_k < V) ? (uint32_t)top_k : std::min<uint32_t>(V, 256u);
         thread_local std::vector<std::pair<float, int32_t>> cand;
         cand.clear();
         if (cand.capacity() < k_lim + 64u) cand.reserve(k_lim + 64u);
         float thresh = max_v - 18.0f * std::max(temp, 0.1f);
-        for (uint32_t j = 0; j < V; ++j) {
+        uint32_t j = 0;
+#if defined(__aarch64__)
+        float32x4_t vt = vdupq_n_f32(thresh);
+        for (; j + 16u <= V; j += 16u) {
+            uint32x4_t c0 = vcgeq_f32(vld1q_f32(logits + j),      vt);
+            uint32x4_t c1 = vcgeq_f32(vld1q_f32(logits + j + 4u), vt);
+            uint32x4_t c2 = vcgeq_f32(vld1q_f32(logits + j + 8u), vt);
+            uint32x4_t c3 = vcgeq_f32(vld1q_f32(logits + j + 12u),vt);
+            uint32x4_t any = vorrq_u32(vorrq_u32(c0, c1), vorrq_u32(c2, c3));
+            if (vmaxvq_u32(any)) {
+                for (uint32_t k = 0; k < 16u; ++k)
+                    if (logits[j + k] >= thresh) cand.emplace_back(logits[j + k], (int32_t)(j + k));
+            }
+        }
+#endif
+        for (; j < V; ++j) {
             if (logits[j] >= thresh) cand.emplace_back(logits[j], (int32_t)j);
         }
         if (cand.empty()) cand.emplace_back(max_v, 0);
@@ -1823,7 +1922,8 @@ public:
     int32_t sample_row(uint32_t row, SamplingParams& sp) {
         if (sp.temperature <= 1e-5f) return ((const int32_t*)sc_argmax_out.cpu_ptr)[row];
         const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)row * Mimo9BConfig::VOCAB_SIZE;
-        auto d = build_filtered_dist(lg, Mimo9BConfig::VOCAB_SIZE, sp.temperature, sp.top_k, sp.top_p);
+        int32_t am = ((const int32_t*)sc_argmax_out.cpu_ptr)[row];
+        auto d = build_filtered_dist(lg, Mimo9BConfig::VOCAB_SIZE, sp.temperature, sp.top_k, sp.top_p, am);
         return sample_dist(d, sp);
     }
 
@@ -2121,6 +2221,7 @@ public:
         float temperature, int32_t top_k, float top_p, uint64_t seed,
         uint32_t* cached_out, double* pf_ms_out, int32_t* first_tok_out
     ) {
+        ensure_worker_qos();
         if (slot >= MAX_SLOTS || n_toks == 0 || n_toks >= max_ctx_) return -1;
         auto t0 = std::chrono::steady_clock::now();
 
@@ -2260,6 +2361,7 @@ public:
 
     // ---- Single-user Decode Step (1-Single-CB Built-in MTP K=1..7 -> AR) ----
     int step_c1(uint32_t slot, int32_t rem_tokens, int32_t* out_toks, int32_t* out_cnt) {
+        ensure_worker_qos();
         if (slot >= MAX_SLOTS || !slots_[slot].active || rem_tokens <= 0) return -1;
         auto& sm = slots_[slot];
 
@@ -2525,17 +2627,18 @@ public:
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
             double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-            if (!use_tree && B_ver >= 1u && B_ver <= 16u && v_ms > 1.0 && v_ms < 120.0) {
+            if (B_ver >= 1u && B_ver <= 16u && v_ms > 1.0 && v_ms < 120.0) {
+                float v_eff = std::max(1.0f, (float)v_ms - (use_tree ? 0.28f : 0.0f));
                 if (!t_c1_ver_scaled) {
-                    float scale = std::clamp((float)v_ms / t_c1_ver_ema[B_ver], 0.25f, 2.5f);
+                    float scale = std::clamp(v_eff / t_c1_ver_ema[B_ver], 0.25f, 2.5f);
                     if (std::fabs(scale - 1.0f) > 0.18f) {
                         for (uint32_t bi = 1u; bi <= 16u; ++bi) t_c1_ver_ema[bi] *= scale;
                     } else {
-                        t_c1_ver_ema[B_ver] = 0.85f * t_c1_ver_ema[B_ver] + 0.15f * (float)v_ms;
+                        t_c1_ver_ema[B_ver] = 0.85f * t_c1_ver_ema[B_ver] + 0.15f * v_eff;
                     }
                     t_c1_ver_scaled = true;
                 } else {
-                    t_c1_ver_ema[B_ver] = 0.85f * t_c1_ver_ema[B_ver] + 0.15f * (float)v_ms;
+                    t_c1_ver_ema[B_ver] = 0.85f * t_c1_ver_ema[B_ver] + 0.15f * v_eff;
                 }
             }
 
@@ -2582,7 +2685,7 @@ public:
                 bool rej = false;
                 for (uint32_t k = 0; k < check_K; ++k) {
                     const float* lg = (const float*)sc_logits.cpu_ptr + (uint64_t)k * Mimo9BConfig::VOCAB_SIZE;
-                    auto p_cur = build_filtered_dist(lg, Mimo9BConfig::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p);
+                    auto p_cur = build_filtered_dist(lg, Mimo9BConfig::VOCAB_SIZE, sm.sp.temperature, sm.sp.top_k, sm.sp.top_p, ((const int32_t*)sc_argmax_out.cpu_ptr)[k]);
                     int32_t dt = block_toks[1u + k];
                     float pv = dist_prob(p_cur, dt), qv = dist_prob(q_dists[k], dt);
                     float ratio = (qv > 0.0f) ? std::min(1.0f, pv / qv) : 0.0f;
@@ -2843,6 +2946,7 @@ public:
 
     // ---- Batched c2..c4 Concurrent Decode (Single-CB Batched Built-in MTP K=1..3 -> Batched AR) ----
     int step_batch(const int32_t* slot_list, int32_t n_slots, int32_t* out_toks, int32_t* out_cnts) {
+        ensure_worker_qos();
         if (n_slots <= 0 || n_slots > (int32_t)MAX_SLOTS) return -1;
         uint32_t B_streams = (uint32_t)n_slots;
 
