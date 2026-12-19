@@ -118,10 +118,23 @@ export MIMO9B_C4_MAX_B="${MIMO9B_C4_MAX_B:-16}"
 export MIMO9B_MAX_TREE_BR="${MIMO9B_MAX_TREE_BR:-4}"
 export MIMO9B_C4_DRAFT_M16="${MIMO9B_C4_DRAFT_M16:-1}"
 
+HTTP_BIN="$DIR/build/mimo9b-http"
+USE_PY="${MIMO9B_USE_PYTHON_SERVER:-0}"
+export MIMO9B_PYTHON="$PYTHON_BIN"
+
 ensure_built() {
-  if [[ ! -f "$DIR/build/libmimo9b_metal.dylib" ]]; then
-    echo "Building libmimo9b_metal.dylib..."
-    make -j8 build/libmimo9b_metal.dylib
+  if [[ "$USE_PY" == "1" ]]; then
+    if [[ ! -f "$DIR/build/libmimo9b_metal.dylib" ]]; then
+      echo "Building libmimo9b_metal.dylib..."
+      if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+      make -j4 dylib
+    fi
+  else
+    if [[ ! -x "$HTTP_BIN" ]]; then
+      echo "Building mimo9b-http..."
+      if xcrun --find metal >/dev/null 2>&1; then make -j4 metallib; fi
+      make -j4 http
+    fi
   fi
 }
 
@@ -130,17 +143,28 @@ url_ready() { curl -sf -m 3 "${URL}/health" >/dev/null 2>&1; }
 cmd_start() {
   if url_ready; then echo "mimo-9b-metal already running at ${URL}"; return 0; fi
   ensure_built
-  nohup "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --max-ctx "$MAX_CTX" \
-    --model-name "$MODEL_NAME" \
-    </dev/null >>"$LOG_FILE" 2>&1 &
+  if [[ "$USE_PY" == "1" ]]; then
+    nohup "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --max-ctx "$MAX_CTX" \
+      --model-name "$MODEL_NAME" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  else
+    nohup "$HTTP_BIN" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --max-ctx "$MAX_CTX" \
+      --model-name "$MODEL_NAME" \
+      --repo-dir "$DIR" \
+      </dev/null >>"$LOG_FILE" 2>&1 &
+  fi
   echo $! >"$PID_FILE"
   for _ in $(seq 1 120); do
     if url_ready; then echo "mimo-9b-metal ready at ${URL}"; return 0; fi
-    sleep 0.25
+    sleep 0.15
   done
   echo "ERROR: mimo-9b-metal did not become ready on ${URL}" >&2
   tail -n 30 "$LOG_FILE" >&2 || true
@@ -149,12 +173,22 @@ cmd_start() {
 
 cmd_run() {
   ensure_built
-  exec "$PYTHON_BIN" "$DIR/server.py" \
-    --host "$HOST" --port "$PORT" \
-    --model-dir "$MODEL_DIR" \
-    --dflash-dir "$DFLASH_DIR" \
-    --max-ctx "$MAX_CTX" \
-    --model-name "$MODEL_NAME"
+  if [[ "$USE_PY" == "1" ]]; then
+    exec "$PYTHON_BIN" "$DIR/server.py" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --max-ctx "$MAX_CTX" \
+      --model-name "$MODEL_NAME"
+  else
+    exec "$HTTP_BIN" \
+      --host "$HOST" --port "$PORT" \
+      --model-dir "$MODEL_DIR" \
+      --dflash-dir "$DFLASH_DIR" \
+      --max-ctx "$MAX_CTX" \
+      --model-name "$MODEL_NAME" \
+      --repo-dir "$DIR"
+  fi
 }
 
 cmd_stop() {

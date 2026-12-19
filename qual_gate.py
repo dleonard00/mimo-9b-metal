@@ -189,6 +189,42 @@ async def run_qual():
         c4_agg_e2e = c4_tot_toks / c4_wall
         c4_sum_dec = sum(r["dec_toks_s"] for r in c4_res)
         print(f"      => c4 agg_e2e={c4_agg_e2e:.2f} tok/s | c4 sum_dec={c4_sum_dec:.2f} tok/s | toks={c4_tot_toks} wall={c4_wall:.2f}s", flush=True)
+        c4_exact = sum(1 for (k, _), r in zip(c4_prompts, c4_res) if r["text"] == c1_t0[k]["text"])
+        print(f"      => c4 T=0.0 exact c1==c4 parity: {c4_exact}/4", flush=True)
+
+        t0 = time.perf_counter()
+        c4_t06_res = await asyncio.gather(*[
+            stream_chat(client, [{"role": "user", "content": p}], max_tokens=256, temperature=0.6, seed=100 + i)
+            for i, (_, p) in enumerate(c4_prompts)
+        ])
+        c4_t06_wall = time.perf_counter() - t0
+        c4_t06_tot = sum(r["completion_tokens"] for r in c4_t06_res)
+        c4_t06_agg = c4_t06_tot / c4_t06_wall
+        c4_t06_sum = sum(r["dec_toks_s"] for r in c4_t06_res)
+        print(f"      => c4 T=0.6 agg_e2e={c4_t06_agg:.2f} tok/s | c4 T=0.6 sum_dec={c4_t06_sum:.2f} tok/s | toks={c4_t06_tot}", flush=True)
+
+        p8 = c4_prompts + [PROMPTS[5], PROMPTS[0], PROMPTS[1], PROMPTS[4]]
+        t0 = time.perf_counter()
+        c8_t0_res = await asyncio.gather(*[
+            stream_chat(client, [{"role": "user", "content": p}], max_tokens=256, temperature=0.0)
+            for _, p in p8
+        ])
+        c8_t0_wall = time.perf_counter() - t0
+        c8_t0_tot = sum(r["completion_tokens"] for r in c8_t0_res)
+        c8_t0_agg = c8_t0_tot / c8_t0_wall
+        c8_t0_sum = sum(r["dec_toks_s"] for r in c8_t0_res)
+        print(f"      => c8 T=0.0 agg_e2e={c8_t0_agg:.2f} tok/s | c8 T=0.0 sum_dec={c8_t0_sum:.2f} tok/s | toks={c8_t0_tot}", flush=True)
+
+        t0 = time.perf_counter()
+        c8_t06_res = await asyncio.gather(*[
+            stream_chat(client, [{"role": "user", "content": p}], max_tokens=256, temperature=0.6, seed=200 + i)
+            for i, (_, p) in enumerate(p8)
+        ])
+        c8_t06_wall = time.perf_counter() - t0
+        c8_t06_tot = sum(r["completion_tokens"] for r in c8_t06_res)
+        c8_t06_agg = c8_t06_tot / c8_t06_wall
+        c8_t06_sum = sum(r["dec_toks_s"] for r in c8_t06_res)
+        print(f"      => c8 T=0.6 agg_e2e={c8_t06_agg:.2f} tok/s | c8 T=0.6 sum_dec={c8_t06_sum:.2f} tok/s | toks={c8_t06_tot}", flush=True)
 
         # 5. 4K Cold Prefill (~4,100 tokens) + Needle & 4K Warm Prefix Cache
         print("[5/8] 4K Cold Prefill (~4,100 tok) + Needle & 4K Warm Prefix Cache...", flush=True)
@@ -290,6 +326,15 @@ async def run_qual():
         stxt = "".join(anth_stream_text).strip()
         anth_stream_ok = ("message_start" in anth_events and "message_stop" in anth_events and len(stxt) > 0)
         print(f"      Anthropic stream    : events={len(anth_events)} pass={anth_stream_ok} text={stxt!r}", flush=True)
+        comp_resp = await client.post(
+            f"{BASE}/v1/completions",
+            json={"model": "mimo-v2.6-distill-qwen-9b", "prompt": "The capital of France is", "max_tokens": 16, "temperature": 0.0},
+            timeout=30.0,
+        )
+        comp_resp.raise_for_status()
+        comp_txt = (comp_resp.json().get("choices") or [{}])[0].get("text", "")
+        comp_ok = ("Paris" in comp_txt)
+        print(f"      /v1/completions     : pass={comp_ok} text={comp_txt.strip()[:60]!r}", flush=True)
 
         stats_final = (await client.get(f"{BASE}/stats")).json()
 
@@ -305,6 +350,7 @@ async def run_qual():
         and think_ok
         and anth_ok
         and anth_stream_ok
+        and comp_ok
         and r_4k_warm_sys["cached_tokens"] > 3000
         and r_4k_warm_exact["cached_tokens"] == r_4k_warm_exact["prompt_tokens"]
         and r_16k_warm["cached_tokens"] > 15000
@@ -329,6 +375,14 @@ async def run_qual():
         "c4_agg_e2e_toks_s": round(c4_agg_e2e, 2),
         "c4_sum_dec_toks_s": round(c4_sum_dec, 2),
         "c4_total_tokens": c4_tot_toks,
+        "c4_exact_c1_parity": f"{c4_exact}/4",
+        "c4_t06_agg_e2e_toks_s": round(c4_t06_agg, 2),
+        "c4_t06_sum_dec_toks_s": round(c4_t06_sum, 2),
+        "c8_t0_agg_e2e_toks_s": round(c8_t0_agg, 2),
+        "c8_t0_sum_dec_toks_s": round(c8_t0_sum, 2),
+        "c8_t06_agg_e2e_toks_s": round(c8_t06_agg, 2),
+        "c8_t06_sum_dec_toks_s": round(c8_t06_sum, 2),
+        "completions_pass": comp_ok,
         "pf_4k_cold_toks_s": round(pf_4k_cold_tps, 1),
         "pf_4k_cold_ttft_s": round(r_4k_cold["ttft_s"], 3),
         "pf_4k_prompt_tokens": r_4k_cold["prompt_tokens"],
