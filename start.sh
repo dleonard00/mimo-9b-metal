@@ -97,15 +97,15 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
-# Auto-detect GPU core count so M5 Ultra (80 cores) gets Split-K 6/6 + BK128 M<=32 while M5 Max (40 cores) keeps 2/4/16
+# Auto-detect GPU core count so M5 Ultra (80 cores) gets Move 37 R7 Split-K 6/6 + BK128 M<=64 + c16/c32 caps while M5 Max (40 cores) keeps 4/6/16
 GPU_CORES="$(ioreg -rc AGXAccelerator -d 2 2>/dev/null | awk -F= '/"gpu-core-count"/{gsub(/[^0-9]/,"",$2); v=$2} END{print v+0}' || true)"
 if [[ "${GPU_CORES:-0}" -ge 60 ]]; then
-  DEF_SW=6; DEF_SN=6; DEF_BM=32
+  DEF_SW=6; DEF_SN=6; DEF_BM=64; DEF_C16=48; DEF_C32=64
 else
-  DEF_SW=4; DEF_SN=6; DEF_BM=16
+  DEF_SW=4; DEF_SN=6; DEF_BM=16; DEF_C16=32; DEF_C32=32
 fi
 
-# Tuned defaults (Move 37 R3 Winner: Coalesced Q4_0 BK=128 DFlash + Fused Split-K GU+SiLU + 4-Branch Caterpillar Tree + m16 c4 Draft + Deferred Prefill Ingest)
+# Tuned defaults (Move 37 R7 Winner: 8KB 8-SG Prefill NAX + Piecewise M=1..64 Decode/Direct-M64 + 32 Slots Split Lazy KV + Zero-Memset Cold GDN + Cold-Spike-Proof Bayes Calibration)
 export MIMO9B_DF_OPT="${MIMO9B_DF_OPT:-1}"
 export MIMO9B_DF_ALPHA="${MIMO9B_DF_ALPHA:-1.0}"
 export MIMO9B_DF_C1_BS="${MIMO9B_DF_C1_BS:-16}"
@@ -114,7 +114,11 @@ export MIMO9B_DF_PRUNE_V="${MIMO9B_DF_PRUNE_V:-98304}"
 export MIMO9B_SPLITK_WIDE="${MIMO9B_SPLITK_WIDE:-$DEF_SW}"
 export MIMO9B_SPLITK_NARROW="${MIMO9B_SPLITK_NARROW:-$DEF_SN}"
 export MIMO9B_BK128_MAX_M="${MIMO9B_BK128_MAX_M:-$DEF_BM}"
+export MIMO9B_GEMV_MAX_M="${MIMO9B_GEMV_MAX_M:-8}"
+export MIMO9B_DF_L5_TRUNC="${MIMO9B_DF_L5_TRUNC:-1}"
 export MIMO9B_C4_MAX_B="${MIMO9B_C4_MAX_B:-16}"
+export MIMO9B_C16_MAX_B="${MIMO9B_C16_MAX_B:-$DEF_C16}"
+export MIMO9B_C32_MAX_B="${MIMO9B_C32_MAX_B:-$DEF_C32}"
 export MIMO9B_MAX_TREE_BR="${MIMO9B_MAX_TREE_BR:-4}"
 export MIMO9B_C4_DRAFT_M16="${MIMO9B_C4_DRAFT_M16:-1}"
 
@@ -161,7 +165,11 @@ cmd_start() {
       --repo-dir "$DIR" \
       </dev/null >>"$LOG_FILE" 2>&1 &
   fi
-  echo $! >"$PID_FILE"
+  SERVER_PID=$!
+  echo "$SERVER_PID" >"$PID_FILE"
+  if command -v caffeinate >/dev/null 2>&1; then
+    nohup caffeinate -dims -w "$SERVER_PID" </dev/null >/dev/null 2>&1 &
+  fi
   for _ in $(seq 1 120); do
     if url_ready; then echo "mimo-9b-metal ready at ${URL}"; return 0; fi
     sleep 0.15

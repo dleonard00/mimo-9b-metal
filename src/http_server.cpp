@@ -484,7 +484,7 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Move 37 R6: Zero-penalty burst coalescing (0.0 ms on c1 where inflight_tok == 0!)
+                // Move 37 R6/R7: Zero-penalty burst coalescing (0.0 ms on c1 where inflight_tok == 0!)
                 if (pending.size() < free_slots.size() && inflight_tok.load(std::memory_order_acquire) > 0) {
                     auto t_coal = std::chrono::steady_clock::now();
                     while (pending.size() < free_slots.size() &&
@@ -492,7 +492,8 @@ public:
                            !stop_flag.load()) {
                         auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t_coal).count();
-                        if (elapsed_us >= 3500) break;
+                        int64_t limit_us = (pending.size() >= 8u) ? 5500 : 3500;
+                        if (elapsed_us >= limit_us) break;
                         pend_cv.wait_for(lk, std::chrono::microseconds(250));
                     }
                 }

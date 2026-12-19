@@ -67,7 +67,33 @@ struct MMContext {
     MMBuffer* const_buf;
     size_t const_offset;
     bool residency_dirty;
+    id<NSObject> latency_activity;
 };
+
+static id<MTLLibrary> compile_metal4_source(id<MTLDevice> dev, NSString* pathStr, NSError** outErr) {
+    NSString* rawSrc = [NSString stringWithContentsOfFile:pathStr encoding:NSUTF8StringEncoding error:outErr];
+    if (!rawSrc) return nil;
+    NSString* dir = [pathStr stringByDeletingLastPathComponent];
+    NSMutableString* expanded = [NSMutableString stringWithCapacity:rawSrc.length + 16384];
+    for (NSString* line in [rawSrc componentsSeparatedByString:@"\n"]) {
+        NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if ([trimmed hasPrefix:@"#include \""] && [trimmed hasSuffix:@"\""]) {
+            NSString* incName = [trimmed substringWithRange:NSMakeRange(10, trimmed.length - 11)];
+            NSString* incPath = [dir stringByAppendingPathComponent:incName];
+            NSString* incSrc = [NSString stringWithContentsOfFile:incPath encoding:NSUTF8StringEncoding error:outErr];
+            if (!incSrc) return nil;
+            [expanded appendString:incSrc];
+            [expanded appendString:@"\n"];
+        } else {
+            [expanded appendString:line];
+            [expanded appendString:@"\n"];
+        }
+    }
+    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1);
+    opts.mathMode = MTLMathModeFast;
+    return [dev newLibraryWithSource:expanded options:opts error:outErr];
+}
 
 extern "C" {
 
@@ -84,36 +110,7 @@ MMContext* mm_init(const char* metallib_path) {
         if (metallib_path && metallib_path[0] != '\0') {
             NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
             if ([pathStr hasSuffix:@".metal"]) {
-                NSString* rawSrc = [NSString stringWithContentsOfFile:pathStr encoding:NSUTF8StringEncoding error:&err];
-                if (!rawSrc) {
-                    fprintf(stderr, "[metal] Failed to read shader source '%s': %s\n",
-                            metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                    return nullptr;
-                }
-                NSString* dir = [pathStr stringByDeletingLastPathComponent];
-                NSMutableString* expanded = [NSMutableString stringWithCapacity:rawSrc.length + 16384];
-                for (NSString* line in [rawSrc componentsSeparatedByString:@"\n"]) {
-                    NSString* trimmed = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-                    if ([trimmed hasPrefix:@"#include \""] && [trimmed hasSuffix:@"\""]) {
-                        NSString* incName = [trimmed substringWithRange:NSMakeRange(10, trimmed.length - 11)];
-                        NSString* incPath = [dir stringByAppendingPathComponent:incName];
-                        NSString* incSrc = [NSString stringWithContentsOfFile:incPath encoding:NSUTF8StringEncoding error:&err];
-                        if (!incSrc) {
-                            fprintf(stderr, "[metal] Failed to read include '%s': %s\n",
-                                    incPath.UTF8String, err ? err.localizedDescription.UTF8String : "unknown");
-                            return nullptr;
-                        }
-                        [expanded appendString:incSrc];
-                        [expanded appendString:@"\n"];
-                    } else {
-                        [expanded appendString:line];
-                        [expanded appendString:@"\n"];
-                    }
-                }
-                MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-                opts.languageVersion = (MTLLanguageVersion)((4 << 16) | 1);
-                opts.mathMode = MTLMathModeFast;
-                lib = [dev newLibraryWithSource:expanded options:opts error:&err];
+                lib = compile_metal4_source(dev, pathStr, &err);
                 if (!lib) {
                     fprintf(stderr, "[metal] Failed to compile Metal 4.1 source '%s': %s\n",
                             metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
@@ -123,9 +120,30 @@ MMContext* mm_init(const char* metallib_path) {
                 NSURL* url = [NSURL fileURLWithPath:pathStr];
                 lib = [dev newLibraryWithURL:url error:&err];
                 if (!lib) {
-                    fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                            metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                    return nullptr;
+                    // Zero-Xcode Runtime Metal 4.1 Fallback: compile sibling metal/kernels_mimo9b.metal directly!
+                    NSString* parentDir = [[pathStr stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+                    NSArray<NSString*>* cands = @[
+                        [parentDir stringByAppendingPathComponent:@"metal/kernels_mimo9b.metal"],
+                        @"metal/kernels_mimo9b.metal"
+                    ];
+                    for (NSString* cand in cands) {
+                        if ([[NSFileManager defaultManager] isReadableFileAtPath:cand]) {
+                            NSError* srcErr = nil;
+                            lib = compile_metal4_source(dev, cand, &srcErr);
+                            if (lib) {
+                                fprintf(stderr, "[metal] Runtime-compiled Metal 4.1 fallback '%s' (metallib unavailable)\n",
+                                        cand.UTF8String);
+                                break;
+                            } else {
+                                err = srcErr;
+                            }
+                        }
+                    }
+                    if (!lib) {
+                        fprintf(stderr, "[metal] Failed to load metallib '%s' and runtime fallback failed: %s\n",
+                                metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+                        return nullptr;
+                    }
                 }
             }
         }
@@ -212,6 +230,9 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->const_buf = nullptr;
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
+            reason:@"mimo-9b-metal low-latency Metal 4.1 inference"];
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -251,6 +272,10 @@ void mm_residency_release(MMContext* ctx) {
             }
             ctx->queues[b] = nil;
         }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         ctx->queue = nil;
         if (ctx->residency) {
             [ctx->residency removeAllAllocations];
@@ -270,6 +295,10 @@ void mm_destroy(MMContext* ctx) {
             ctx->const_buf->buf = nil;
             delete ctx->const_buf;
             ctx->const_buf = nullptr;
+        }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
         }
         ctx->queue = nil;
         ctx->residency = nil;

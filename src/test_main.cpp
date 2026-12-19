@@ -15,14 +15,73 @@ int main(int argc, char** argv) {
     std::string model_dir = env_model ? env_model : (home + "/models/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit");
     std::string dflash_dir = env_draft ? env_draft : (home + "/models/z-lab/Qwen3.5-9B-DFlash");
     bool do_profile = false;
+    bool do_parity  = false;
     std::vector<int32_t> dbg;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--profile") == 0) do_profile = true;
+        else if (std::strcmp(argv[i], "--parity") == 0) do_parity = true;
         else if (i == 1 && argv[i][0] != '-') model_dir = argv[i];
         else dbg.push_back(std::atoi(argv[i]));
     }
     Mimo9BEngine eng;
-    if (!eng.init(model_dir, "metal/kernels_mimo9b.metal", do_profile ? dflash_dir : "", 32768)) return 1;
+    if (!eng.init(model_dir, "metal/kernels_mimo9b.metal", (do_profile || do_parity) ? dflash_dir : "", 32768)) return 1;
+
+    if (do_parity) {
+        // Verify: (1) Exact AR == DFlash over 128 greedy tokens, (2) Exact AR == 8-Gram over 128 verbatim tokens,
+        //         (3) Exact GPU Top-K == CPU Top-K (0.00000000 max logit diff & 100% identical sampled token sequence!)
+        std::vector<int32_t> prompt = {248045, 872, 198, 7985, 264, 62332, 13027, 729, 1667, 4837, 50279, 311, 11859, 279, 308, 413, 62356, 1372, 13, 248046, 198, 248045, 77091, 198};
+        auto run_gen = [&](bool use_df, bool use_ng, float temp, int top_k, float top_p, int topk_mode, const std::vector<int32_t>& pr, int max_tok) {
+            eng.use_dflash_ = use_df;
+            eng.use_ngram_ = use_ng;
+            eng.gpu_topk_mode_ = topk_mode;
+            uint32_t cached = 0; double pf_ms = 0; int32_t ft = 0;
+            eng.slot_prefill(0, pr.data(), (uint32_t)pr.size(), temp, top_k, top_p, 42, &cached, &pf_ms, &ft);
+            std::vector<int32_t> out = {ft};
+            int32_t buf[32]; int32_t cnt = 0;
+            while ((int)out.size() < max_tok) {
+                eng.step_c1(0, max_tok - (int)out.size(), buf, &cnt, 32);
+                if (cnt <= 0) break;
+                for (int i = 0; i < cnt && (int)out.size() < max_tok; ++i) out.push_back(buf[i]);
+            }
+            eng.slot_release(0);
+            return out;
+        };
+        auto ar = run_gen(false, false, 0.0f, 0, 1.0f, 1, prompt, 128);
+        auto df = run_gen(true,  false, 0.0f, 0, 1.0f, 1, prompt, 128);
+        int m_df = 0; for (size_t i = 0; i < ar.size() && i < df.size(); ++i) if (ar[i] == df[i]) ++m_df;
+
+        // Verbatim repeat prompt for 8-gram check
+        std::vector<int32_t> rep_p = prompt;
+        for (int i = 0; i < 64; ++i) rep_p.push_back(ar[i]);
+        auto ar_r = run_gen(false, false, 0.0f, 0, 1.0f, 1, rep_p, 64);
+        auto ng_r = run_gen(true,  true,  0.0f, 0, 1.0f, 1, rep_p, 64);
+        int m_ng = 0; for (size_t i = 0; i < ar_r.size() && i < ng_r.size(); ++i) if (ar_r[i] == ng_r[i]) ++m_ng;
+
+        // GPU Top-K vs CPU Top-K exact match at T=0.6 top_k=20 top_p=0.95 (AR single-step exactness)
+        auto tk_cpu = run_gen(false, false, 0.6f, 20, 0.95f, 0, prompt, 64);
+        auto tk_gpu = run_gen(false, false, 0.6f, 20, 0.95f, 2, prompt, 64);
+        int m_tk = 0; for (size_t i = 0; i < tk_cpu.size() && i < tk_gpu.size(); ++i) if (tk_cpu[i] == tk_gpu[i]) ++m_tk;
+
+        // Also check max abs diff of top-20 GPU Top-K values vs CPU sorted top-20 on last prefill logits
+        eng.use_dflash_ = false; eng.gpu_topk_mode_ = 2;
+        uint32_t cached = 0; double pf_ms = 0; int32_t ft = 0;
+        eng.slot_prefill(0, prompt.data(), (uint32_t)prompt.size(), 0.6f, 20, 0.95f, 42, &cached, &pf_ms, &ft);
+        const float* lg = (const float*)eng.sc_logits.cpu_ptr;
+        std::vector<std::pair<float,int32_t>> cpu_v(Mimo9BConfig::VOCAB_SIZE);
+        for (uint32_t v = 0; v < Mimo9BConfig::VOCAB_SIZE; ++v) cpu_v[v] = {lg[v], (int32_t)v};
+        std::partial_sort(cpu_v.begin(), cpu_v.begin() + 20, cpu_v.end(),
+                          [](auto& a, auto& b){ return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second); });
+        const float* gtv = (const float*)eng.sc_topk_out_val.cpu_ptr;
+        const int32_t* gti = (const int32_t*)eng.sc_topk_out_id.cpu_ptr;
+        float max_tk_diff = 0.0f; int tk_id_ok = 0;
+        for (int k = 0; k < 20; ++k) {
+            max_tk_diff = std::max(max_tk_diff, std::fabs(gtv[k] - cpu_v[k].first));
+            if (gti[k] == cpu_v[k].second) ++tk_id_ok;
+        }
+        printf("PARITY: AR==DFlash %d/128 | AR==8Gram %d/64 | GPU_TopK==CPU_TopK %d/64 | Top20_id=%d/20 max_diff=%.8f\n",
+               m_df, m_ng, m_tk, tk_id_ok, max_tk_diff);
+        return (m_df == 128 && m_ng == 64 && m_tk == 64 && tk_id_ok == 20 && max_tk_diff == 0.0f) ? 0 : 1;
+    }
 
     if (do_profile) {
         auto time_gpu = [&](int iters, auto fn) -> double {
@@ -37,28 +96,27 @@ int main(int argc, char** argv) {
             return best;
         };
 
-        // 1. Decode/Verify B=1..32 curve
+        // 1. Decode/Verify B=1..64 curve
         printf("\n=== VERIFY LATENCY CURVE (32 layers + logits) ===\n");
-        uint32_t bs_list[] = {1, 2, 3, 4, 5, 6, 8, 12, 16, 20, 24, 28, 32};
+        uint32_t bs_list[] = {1, 2, 4, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64};
         for (uint32_t B : bs_list) {
             int32_t* ti = (int32_t*)eng.sc_tok_ids.cpu_ptr;
             int32_t* si = (int32_t*)eng.sc_slot_ids.cpu_ptr;
             uint32_t* pi = (uint32_t*)eng.sc_pos_ids.cpu_ptr;
-            uint32_t n_str = (B <= 16) ? 1u : 4u;
+            uint32_t n_str = (B <= 16) ? 1u : ((B <= 32) ? 4u : 16u);
             uint32_t tps = B / n_str;
             for (uint32_t i = 0; i < B; ++i) { ti[i] = 100 + (int32_t)i; si[i] = (int32_t)(i / tps); pi[i] = 64 + (i % tps); }
             double ms = time_gpu(3, [&] {
                 eng.enc_forward_32layers(B, tps, 0, 64, false, 0, 0, (B > 1), true, 0, B, (B > 1));
             });
-            printf("  B=%2u (streams=%u x %2u): %6.2f ms (%.1f GB/s eff)\n", B, n_str, tps, ms, 5.45 / (ms * 1e-3));
+            printf("  B=%2u (streams=%2u x %2u): %6.2f ms (%.1f GB/s eff)\n", B, n_str, tps, ms, 5.45 / (ms * 1e-3));
         }
 
         // 2. DFlash draft latency
         printf("\n=== DFLASH DRAFT LATENCY ===\n");
-        int32_t sls[4] = {0, 1, 2, 3}, anc[4] = {100, 101, 102, 103};
-        uint32_t stp[4] = {64, 64, 64, 64};
-        for (uint32_t s = 0; s < 4; ++s) eng.slots_[s].df_len = 64;
-        for (auto [ns, bs] : std::vector<std::pair<uint32_t, uint32_t>>{{1, 16}, {1, 8}, {4, 4}, {4, 6}, {4, 8}}) {
+        int32_t sls[32], anc[32]; uint32_t stp[32];
+        for (uint32_t s = 0; s < 32; ++s) { sls[s] = (int32_t)s; anc[s] = 100 + (int32_t)s; stp[s] = 64; eng.slots_[s].df_len = 64; }
+        for (auto [ns, bs] : std::vector<std::pair<uint32_t, uint32_t>>{{1, 16}, {1, 8}, {4, 4}, {4, 8}, {8, 4}, {16, 2}, {32, 2}}) {
             eng.dflash_draft_streams(sls, anc, stp, ns, bs);
             double best = 1e9;
             for (int it = 0; it < 4; ++it) {
@@ -133,11 +191,13 @@ int main(int argc, char** argv) {
             uint32_t conv_dim, stride_all, conv_stride, ssm_stride;
             float eps;
             uint32_t var_rows;
-            uint32_t stream_off[4];
-            uint32_t stream_cnt[4];
-        } gp{M, M, 0, 0, 0, 0, 4, Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_IN_ALL_DIM,
+            uint32_t stream_off[32];
+            uint32_t stream_cnt[32];
+            uint32_t tree_fork_pack, tree_start_pack;
+            uint32_t row_map[4];
+        } gp{M, M, 0, 0, 0, 0, Mimo9BEngine::MAX_SLOTS, Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_IN_ALL_DIM,
              3u * Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_V_HEADS * 128u * 128u, Mimo9BConfig::RMS_EPS,
-             0u, {0,0,0,0}, {0,0,0,0}};
+             0u, {}, {}, 0u, 0u, {0,0,0,0}};
         double t_gdn_conv = time_gpu(3, [&]{
             uint64_t gpa = mm_push_constants(eng.ctx_, &gp, sizeof(gp));
             mm_enc_set_pipeline(eng.ctx_, eng.p_gdn_conv_pf);
