@@ -97,15 +97,16 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
-# Auto-detect GPU core count so M5 Ultra (80 cores) gets Move 37 R7 Split-K 6/6 + BK128 M<=64 + c16/c32 caps while M5 Max (40 cores) keeps 4/6/16
+# Auto-detect GPU core count so M5 Ultra (80 cores) gets Move 37 R8 Split-K 6/6 + BK128 M<=64 + 64 lazy slots while M5 Max (40 cores) keeps 4/6/16 + 32 slots
 GPU_CORES="$(ioreg -rc AGXAccelerator -d 2 2>/dev/null | awk -F= '/"gpu-core-count"/{gsub(/[^0-9]/,"",$2); v=$2} END{print v+0}' || true)"
 if [[ "${GPU_CORES:-0}" -ge 60 ]]; then
-  DEF_SW=6; DEF_SN=6; DEF_BM=64; DEF_C16=48; DEF_C32=64
+  DEF_SW=6; DEF_SN=6; DEF_BM=64; DEF_C16=64; DEF_C32=64; DEF_SLOTS=64
 else
-  DEF_SW=4; DEF_SN=6; DEF_BM=16; DEF_C16=32; DEF_C32=32
+  DEF_SW=4; DEF_SN=6; DEF_BM=16; DEF_C16=32; DEF_C32=32; DEF_SLOTS=32
 fi
 
-# Tuned defaults (Move 37 R7 Winner: 8KB 8-SG Prefill NAX + Piecewise M=1..64 Decode/Direct-M64 + 32 Slots Split Lazy KV + Zero-Memset Cold GDN + Cold-Spike-Proof Bayes Calibration)
+# Tuned defaults (Move 37 R8 Winner: 16KB DB 8-SG Swizzled Prefill + BN64-BK64 m64 Narrow/LM + Longest-Suffix K=63 PLD + 64 Lazy Slots + c64 Adaptive Spec-Bypass)
+export MIMO9B_SLOTS="${MIMO9B_SLOTS:-$DEF_SLOTS}"
 export MIMO9B_DF_OPT="${MIMO9B_DF_OPT:-1}"
 export MIMO9B_DF_ALPHA="${MIMO9B_DF_ALPHA:-1.0}"
 export MIMO9B_DF_C1_BS="${MIMO9B_DF_C1_BS:-16}"
@@ -156,7 +157,7 @@ cmd_start() {
       --model-name "$MODEL_NAME" \
       </dev/null >>"$LOG_FILE" 2>&1 &
   else
-    nohup "$HTTP_BIN" \
+    nohup /usr/sbin/taskpolicy -a -t 0 -l 0 "$HTTP_BIN" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \
@@ -189,7 +190,7 @@ cmd_run() {
       --max-ctx "$MAX_CTX" \
       --model-name "$MODEL_NAME"
   else
-    exec "$HTTP_BIN" \
+    exec /usr/sbin/taskpolicy -a -t 0 -l 0 "$HTTP_BIN" \
       --host "$HOST" --port "$PORT" \
       --model-dir "$MODEL_DIR" \
       --dflash-dir "$DFLASH_DIR" \

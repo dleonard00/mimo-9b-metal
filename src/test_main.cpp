@@ -37,9 +37,9 @@ int main(int argc, char** argv) {
             uint32_t cached = 0; double pf_ms = 0; int32_t ft = 0;
             eng.slot_prefill(0, pr.data(), (uint32_t)pr.size(), temp, top_k, top_p, 42, &cached, &pf_ms, &ft);
             std::vector<int32_t> out = {ft};
-            int32_t buf[32]; int32_t cnt = 0;
+            int32_t buf[64]; int32_t cnt = 0;
             while ((int)out.size() < max_tok) {
-                eng.step_c1(0, max_tok - (int)out.size(), buf, &cnt, 32);
+                eng.step_c1(0, max_tok - (int)out.size(), buf, &cnt, 64);
                 if (cnt <= 0) break;
                 for (int i = 0; i < cnt && (int)out.size() < max_tok; ++i) out.push_back(buf[i]);
             }
@@ -187,15 +187,17 @@ int main(int argc, char** argv) {
         });
 
         struct {
-            uint32_t B, toks_per_slot, slot, row_off, in_buf_mask, out_buf_mask, max_slots;
+            uint32_t B, toks_per_slot, slot, row_off;
+            uint64_t in_buf_mask, out_buf_mask;
+            uint32_t max_slots;
             uint32_t conv_dim, stride_all, conv_stride, ssm_stride;
             float eps;
             uint32_t var_rows;
-            uint32_t stream_off[32];
-            uint32_t stream_cnt[32];
+            uint32_t stream_off[64];
+            uint32_t stream_cnt[64];
             uint32_t tree_fork_pack, tree_start_pack;
             uint32_t row_map[4];
-        } gp{M, M, 0, 0, 0, 0, Mimo9BEngine::MAX_SLOTS, Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_IN_ALL_DIM,
+        } gp{M, M, 0, 0, 0ull, 0ull, Mimo9BEngine::MAX_SLOTS, Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_IN_ALL_DIM,
              3u * Mimo9BConfig::GDN_CONV_DIM, Mimo9BConfig::GDN_V_HEADS * 128u * 128u, Mimo9BConfig::RMS_EPS,
              0u, {}, {}, 0u, 0u, {0,0,0,0}};
         double t_gdn_conv = time_gpu(3, [&]{

@@ -310,7 +310,7 @@ struct MimoThinkState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[32] = {};
+    int32_t toks[64] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -492,7 +492,7 @@ public:
                            !stop_flag.load()) {
                         auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t_coal).count();
-                        int64_t limit_us = (pending.size() >= 8u) ? 5500 : 3500;
+                        int64_t limit_us = (pending.size() >= 16u) ? 9000 : ((pending.size() >= 8u) ? 5500 : 3500);
                         if (elapsed_us >= limit_us) break;
                         pend_cv.wait_for(lk, std::chrono::microseconds(250));
                     }
@@ -625,7 +625,7 @@ public:
 
     void run() {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        int32_t out_c1[32];
+        int32_t out_c1[64];
         int32_t cnt_c1 = 0;
         int32_t sids[Mimo9BEngine::MAX_SLOTS];
         int32_t out_batch[Mimo9BEngine::MAX_SLOTS * 16];
@@ -657,7 +657,7 @@ public:
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
                 cnt_c1 = 0;
-                int rc = eng->step_c1(sid, rem, out_c1, &cnt_c1, 32);
+                int rc = eng->step_c1(sid, rem, out_c1, &cnt_c1, 64);
                 sync_stats();
                 if (rc != 0 || cnt_c1 <= 0 || handle_tokens(sl, out_c1, cnt_c1)) {
                     release_slot_id(sid);
@@ -1430,7 +1430,12 @@ int main(int argc, char** argv) {
     if (shader_path.empty()) {
         std::string cand_lib = repo_dir + "/build/mimo9b.metallib";
         std::string cand_src = repo_dir + "/metal/kernels_mimo9b.metal";
-        shader_path = (access(cand_lib.c_str(), R_OK) == 0) ? cand_lib : cand_src;
+        struct stat st_lib{}, st_src{};
+        bool use_lib = (stat(cand_lib.c_str(), &st_lib) == 0);
+        if (use_lib && stat(cand_src.c_str(), &st_src) == 0 && st_src.st_mtime > st_lib.st_mtime) {
+            use_lib = false;
+        }
+        shader_path = use_lib ? cand_lib : cand_src;
     }
 
     std::string eff_df = dir_exists(dflash_dir) ? dflash_dir : "";
