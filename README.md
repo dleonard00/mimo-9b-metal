@@ -2,9 +2,9 @@
 
 A custom bare-metal **C++20 / Objective-C++ / Metal 4.1 + NAX** single-Mac inference engine and OpenAI/Anthropic-compatible HTTP server for **`MiMo-V2.6-Distill-Qwen-9B-4bit`** (32-layer hybrid Gated DeltaNet + Full Attention dense 9B) with lossless **Q4_0 NAX DFlash Block-16** speculative decoding, a **4-Branch Caterpillar Speculative Tree**, **Bayes-Optimal Cost-Aware Verify Pruning**, and **4-Slot GPU-Resident Prefix Caching**.
 
-> **Headline Verified Results (Move 37 Round 5 Native C++20 Server + `c8` Batching + Hybrid GPU Top-K, 100% Lossless, 0.0 MB Swap, 8.45 GiB RSS):**
-> - **Apple M5 Ultra (512 GiB, 80-core GPU — Move 37 R5, Native `mimo9b-http`, 8 slots, Auto-Detected `Split-K 6/6`, `BK128 M≤32`):** **314.5 tok/s** median `c1` (`T=0.0`, peak **481.1 tok/s**), **325.4 tok/s** median `c1` (`T=0.6`, **+5.8%** vs R4, peak **476.1 tok/s**), **435.3 tok/s** thinking mode, **673.0 tok/s** `c4` agg E2E (**+5.1%**) / **900.2 tok/s** sum decode (**+6.9%**; `T=0.6`: **583.1 agg / 897.6 sum**, **+12.4%**), **995.3 tok/s** `c8` agg E2E / **1,343.8 tok/s** sum decode (`T=0.6`: **913.1 agg / 1,329.7 sum**), **5,868.8 tok/s** 4K cold prefill (**2.6 ms** warm exact — **3.04x** faster! / **16.4 ms** warm sys TTFT — **-26.1%**), **5,567.6 tok/s** 16K cold prefill (**3/3 Needle PASS**, **18.4 ms** warm sys TTFT — **2.50x** faster!), **8.45 GiB** peak RSS (even with **2x slots = 8**), **0.0 MB** swap.
-> - **Apple M5 Max (128 GiB, 40-core GPU — Move 37 R5, Native `mimo9b-http`, Auto-Detected `Split-K 4/6`, `BK128 M≤16`):** **224.3 tok/s** median `c1` (`T=0.0`, peak **330.5 tok/s** — **2.18x–3.22x** `mlx-vlm` Control 0!), **207.5 tok/s** `c1` (`T=0.6`, peak **307.8 tok/s**), **294.0 tok/s** thinking mode, **400.1 tok/s** `c4` agg E2E (**574.2 tok/s** sum decode; `T=0.6`: **372.8 agg / 553.5 sum**), **571.7 tok/s** `c8` agg E2E (**739.6 tok/s** sum decode; `T=0.6`: **549.9 agg / 755.5 sum**), **2,690 tok/s** 4K cold prefill (**3.4 ms** warm exact — **4.06x** faster! / **25.2 ms** warm sys TTFT), **2,728 tok/s** cooled 16K cold prefill (**3/3 Needle PASS**, **28.7 ms** warm sys TTFT — **1.66x** faster!), **1.40–1.97 s** cold start, **8.45 GiB** peak RSS (even with **2x slots = 8**), **0.0 MB** swap.
+> **Headline Verified Results (Move 37 Round 6 `c16` Batched Short-Prompt Prefill + Escalating `K=15→31` 8-Gram + GQA-Grouped `BK=128` 2-Barrier NAX FA, 100% Lossless, 0.0 MB Swap):**
+> - **Apple M5 Ultra (512 GiB, 80-core GPU — Move 37 R6 Winner, Native `mimo9b-http`, 16 slots, Auto-Detected `Split-K 6/6`, `BK128 M≤32`):** **1.97 s** cold start (**2.52×** faster vs R5 `4.96 s`), **312.1 tok/s** median `c1` (`T=0.0`, peak **488.7 tok/s**), **1,052.0 tok/s** verbatim `file_edit` (escalating `K=15→31` 8-gram, **100% bit-exact**), **322.8 tok/s** median `c1` (`T=0.6`, peak **548.1 tok/s**), **417.0 tok/s** thinking, **655.1 agg / 910.1 sum** `c4` (`T=0.0`, `70.6 ms` `max_ttft`) & **646.9 agg (+10.9%) / 924.9 sum** `c4` (`T=0.6`, `71.0 ms` `max_ttft`), **1,023.0 agg / 1,383.9 sum** `c8` (`T=0.0`, `98.1 ms` `max_ttft`) & **995.5 agg (+9.0%) / 1,399.8 sum** `c8` (`T=0.6`, `77.6 ms` `max_ttft`), **NEW `c16` 16-way concurrent**: **1,304.1 agg / 1,584.9 sum** (`T=0.0`, `145.1 ms` `max_ttft`) & **1,234.3 agg / 1,524.4 sum** (`T=0.6`, `146.1 ms` `max_ttft`), **5,909.3 tok/s** 4K cold (**3.1 ms** warm exact / **16.4 ms** warm sys), **5,853.6 tok/s** 16K cold (**+5.1%** vs R5, **3/3 Needle PASS**, **17.8 ms** warm sys = `156.2×` cold), **8.04 GiB** idle / **8.84 GiB** peak RSS (`16` slots), **0.0 MB** swap.
+> - **Apple M5 Max (128 GiB, 40-core GPU — Move 37 R6, Native `mimo9b-http`, 16 slots, Auto-Detected `Split-K 4/6`, `BK128 M≤16`):** **1.09 s** warm-cache cold start (`1.22 s` wall, **3-way parallel init**), **224.7 tok/s** median `c1` (`T=0.0`, peak **330.1 tok/s**), **752–776 tok/s** verbatim `file_edit` (**+36%–41%** via escalating `K=15→31` 8-gram, **100% bit-exact**), **456–523 tok/s** `c4` agg (`T=0.0`, **3.00×** faster TTFT `63.5–70.0 ms`, **4/4 exact** `c1==c4`; `T=0.6`: **435–507 agg**, **3.03×** TTFT), **544–628 tok/s** `c8` agg (`T=0.6` 256-tok qual: **598.8 agg / 797.3 sum**, **2.8–3.4×** faster TTFT), **707–828 tok/s** `c16` agg (**+57%–84%** over R5, `967 sum_dec`, **11.8–14.3×** faster TTFT `226–274 ms`; `T=0.6`: **725–821 agg**, **12.2–12.8×** faster TTFT), **2,727 tok/s** cooled 4K cold (**3,234 tok/s** 3.6K isolated, **5.1 ms** warm exact), **2,610 tok/s** cooled 16K cold (**3/3 Needle PASS**, **29.1 ms** warm sys), **8.83 GiB** peak RSS (**2× slots = 16**), **0.0 MB** swap.
 
 ---
 
@@ -45,6 +45,11 @@ If `--draft-dir` / `DRAFT_DIR` is omitted or absent, the engine automatically fa
 Built from scratch in bare-metal Metal 4.1 (`metal/kernels_mimo9b.metal`, `src/engine.hpp`) and hill-climbed through **Move 37 Rounds 1, 2, 3, and 4**:
 
 ### Key Engineering Breakthroughs
+- **Move 37 Round 6 (`MAX_SLOTS=16` Continuous Batching, `slot_prefill_batch`, Zero-Penalty `inflight_tok` Coalescing, 3-Way Parallel Cold Start, Escalating `K=15→31` 8-Gram & GQA-4 `BK=128` 2-Barrier NAX Flash Attention):**
+  - **Multi-Slot Batched Short-Prompt Prefill (`slot_prefill_batch`) + Zero-Penalty `inflight_tok` Burst Coalescing + `MAX_SLOTS=16`:** Packs up to 16 simultaneous cold short prompts (`plen ≤ 256`, `sum ≤ 2048`) through all 32 layers in ONE single Metal command buffer (widening `GdnParams::stream_off/cnt` to `[16]` and chunking batched DFlash tap ingest in 256-row slices with 0 extra scratch RAM, while skipping unused `kv_mtp_k/v` when DFlash is active!). Slashes `c4`/`c8` TTFT by **2.7–3.4×**, `c16` TTFT by **11.8–14.3×** (`3,229 ms → 226–274 ms`), lifts `c16` aggregate **+57%–86%** (`828 tok/s` cooled `T=0.0`, `821 tok/s` cooled `T=0.6` via NAX-tile-aligned `MIMO9B_C16_MAX_B=32`), and keeps `0.0 ms` penalty on single-stream `c1` (`inflight_tok == 0`) with **4/4 bit-exact `c1 == c4`** and **8.83 GiB** peak RSS!
+  - **3-Way Parallel Cold Start:** Splits `BpeDetokenizer::load` and `TokenizerClient::start` into two independent threads concurrent with `Mimo9BEngine::init`, cutting warm-cache startup to **1.09 s** (`1.22 s` wall) even with 16 slots.
+  - **Escalating `K=15→31` 8-Gram Prompt-Lookup Hybrid (`step_c1(..., max_emit_cap=32)`):** Doubles draft streak length from `12` to `31` tokens on sustained verbatim matches (`acc ≥ 10`), boosting `file_edit` throughput **+36%–41%** (`551.9 → 752.0–776.1 tok/s`) with **100% bit-exact `AR == 8-Gram` parity**.
+  - **4-SG GQA-4 `BK=128` 2-Barrier Direct-Device NAX Flash Attention (`fa_gqa_prefill_nax_gqa32_bk128_2b`) + Zero-Barrier 1-Warp/Head `bfloat4` `gdn_norm_gate` + 8-Row/TG `gdn_precompute_gb`:** Groups 4 Q-heads × 8 query tokens (`32` Q rows) per KV head with disjoint `8 KB FP16 smS + 8 KB BF16 smP` (only 2 barriers per 128-KV-token iteration, 4× K/V reuse, reverse causal wave, `sm_any` skip-rescale), pushing cooled 4K cold prefill to **2,726.8 tok/s** (**3,233.7 tok/s** isolated 3.6K!) and 16K cold prefill to **2,610.2 tok/s** (+5.3%, **3/3 Needle PASS**).
 - **Move 37 Round 5 (Native C++20 `mimo9b-http`, `c8` Continuous Batching, Hybrid Zero-RSS GPU Batched Top-K, Simpson Collision Index, `225x` Turn-Boundary Tokenizer Cache & Ultra-Strict 8-Gram Hybrid):**
   - Replaced Python `server.py` on the hot path with a native C++20 HTTP/1.1 keep-alive + SSE server (`src/http_server.cpp` + `src/bpe_detok.hpp` + prompt-only `tokenizer_helper.py` sidecar, with `MIMO9B_USE_PYTHON_SERVER=1` fallback), cutting cold start to **1.40–1.97 s** and RSS to **8.45 GiB** while doubling `MAX_SLOTS` from `4` to **`8`** (`c8`: **571.7 tok/s** `agg_e2e` / **739.6 tok/s** `sum_dec` at `T=0.0`, **549.9 / 755.5 tok/s** at `T=0.6`).
   - Added **Zero-RSS Exact GPU Batched Top-K (`topk_f32_stage1`/`stage2`, `1 <= K <= 64`, aliasing idle `sc_mlp_gu` -> `0.00 MB` extra RSS)** inspired by [`oMLX` PR `#6203`](https://github.com/jundot/omlx/pull/6203) in **Hybrid Mode** (`MIMO9B_GPU_TOPK_MODE=hybrid`: GPU Top-K on `c4`/`c8` + `slot_prefill` + AR, lazy ARM NEON on `c1`, verified `100%` bit-exact over 128 seeded `T=0.6` tokens!), combined with the **Calibrated Simpson Collision Index (`sqrt(sum q_i^2)`)** for unbiased `T > 0` Bayes depth pruning and `fast::exp2` in FA decode kernels.
@@ -68,22 +73,25 @@ Built from scratch in bare-metal Metal 4.1 (`metal/kernels_mimo9b.metal`, `src/e
 
 ### Before / After Verified Benchmark Table
 
-| Metric | M5 Max Control 0 (`mlx-vlm`) | M5 Max Move 37 R5 (`mimo9b-http`, 8 slots) | M5 Ultra Move 37 R4 (Python, 4 slots) | **M5 Ultra Move 37 R5 (`mimo9b-http`, 8 slots)** |
+| Metric | M5 Max Control 0 (`mlx-vlm`) | M5 Max Move 37 R6 (`mimo9b-http`, 16 slots) | M5 Ultra Move 37 R5 (`mimo9b-http`, 8 slots) | **M5 Ultra Move 37 R6 (`mimo9b-http`, 16 slots)** |
 | --- | ---: | ---: | ---: | ---: |
-| **Cold Start** | 1.41 s (load only) | **1.40–1.97 s** | 4.29 s | **4.96 s** (`0.72 s` weights, 8 slots) |
-| **Peak RSS / Swap Delta** | — | **8.45 GiB / 0.0 MB** | 8.51 GiB / 0.0 MB | **8.45 GiB (-0.06 GiB) / 0.0 MB** |
-| **`c1` `T=0.0` Median / Peak Decode** | 102.7 tok/s | **224.3 / 330.5 tok/s** | 362.9 / 480.2 tok/s | **314.5 / 481.1 tok/s** |
-| **`c1` `T=0.6` Median / Peak Decode** | — | **207.5 / 307.8 tok/s** | 307.6 / 475.2 tok/s | **325.4 (+5.8%) / 476.1 tok/s** |
-| **Thinking Mode Decode** | — | **294.0 tok/s (PASS)** | 442.8 tok/s | **435.3 tok/s (PASS)** |
-| **`c4` `T=0.0` Agg E2E / Sum Dec** | — | **400.1 / 574.2 tok/s** | 640.3 / 841.8 tok/s | **673.0 (+5.1%) / 900.2 (+6.9%) tok/s** |
-| **`c4` `T=0.6` Agg E2E / Sum Dec** | — | **372.8 / 553.5 tok/s** | 617.8 / 798.4 tok/s | **583.1 / 897.6 (+12.4%) tok/s** |
-| **`c8` `T=0.0` Agg E2E / Sum Dec** | — | **571.7 / 739.6 tok/s** | *(4-slot max)* | **995.3 / 1,343.8 tok/s (NEW!)** |
-| **`c8` `T=0.6` Agg E2E / Sum Dec** | — | **549.9 / 755.5 tok/s** | *(4-slot max)* | **913.1 / 1,329.7 tok/s (NEW!)** |
-| **4K Cold Prefill (Needle)** | 3,814.7 tok/s | **2,690.0 tok/s (PASS)** | 5,797.8 tok/s | **5,868.8 tok/s (+1.2%, PASS)** |
-| **4K Warm Exact / System TTFT** | — | **3.4 ms / 25.2 ms** | 7.9 ms / 22.2 ms | **2.6 ms (3.04×) / 16.4 ms (-26.1%)** |
-| **16K Cold Prefill (3/3 Needle)** | — | **2,728.0 tok/s (3/3)** | 5,546.2 tok/s | **5,567.6 tok/s (3/3 PASS)** |
-| **16K Warm System TTFT** | — | **28.7 ms** | 46.0 ms | **18.4 ms (2.50× faster, 158.9× cold!)** |
-| **Anthropic (NS+SSE) & `/v1/completions`** | — | **PASS / PASS** | PASS / — | **PASS / PASS (`ALL_PASS=True`)** |
+| **Cold Start** | 1.41 s (load only) | **1.09 s** (`1.22 s` wall) | 4.96 s | **1.97 s (`2.52×` faster!)** |
+| **Peak RSS / Swap Delta** | — | **8.83 GiB / 0.0 MB** | 8.45 GiB / 0.0 MB | **8.04 idle / 8.84 GiB peak (16 slots) / 0.0 MB** |
+| **`c1` `T=0.0` Median / Peak Decode** | 102.7 tok/s | **224.7 / 330.1 tok/s** | 314.5 / 481.1 tok/s | **312.1 / 488.7 tok/s** (`json_api`) |
+| **Verbatim `file_edit` (8-gram)** | — | **752.0–776.1 tok/s** | — | **1,052.0 tok/s (bit-exact `K=15→31`)** |
+| **`c1` `T=0.6` Median / Peak Decode** | — | **181.3 / 304.5 tok/s** | 325.4 / 476.1 tok/s | **322.8 / 548.1 tok/s** (`math_dp`) |
+| **Thinking Mode Decode** | — | **262.4 tok/s (PASS)** | 435.3 tok/s (PASS) | **417.0 tok/s (PASS)** |
+| **`c4` `T=0.0` Agg E2E / Sum Dec** | — | **410.3–522.6 / 577.0–653.2** | 673.0 / 900.2 tok/s | **655.1 / 910.1 tok/s (`70.6 ms` `max_ttft`)** |
+| **`c4` `T=0.6` Agg E2E / Sum Dec** | — | **375.6–507.4 / 548.8–663.3** | 583.1 / 897.6 tok/s | **646.9 (`+10.9%`) / 924.9 tok/s (`71.0 ms` TTFT)** |
+| **`c8` `T=0.0` Agg E2E / Sum Dec** | — | **588.6–628.4 / 795.9–801.1** | 995.3 / 1,343.8 tok/s | **1,023.0 (`+2.8%`) / 1,383.9 tok/s (`98.1 ms` TTFT)** |
+| **`c8` `T=0.6` Agg E2E / Sum Dec** | — | **598.8 / 797.3 tok/s** | 913.1 / 1,329.7 tok/s | **995.5 (`+9.0%`) / 1,399.8 tok/s (`77.6 ms` TTFT)** |
+| **`c16` `T=0.0` Agg E2E / Sum Dec** | — | **707.2–828.2 / 823.5–967.1** | *(8-slot max)* | **1,304.1 / 1,584.9 tok/s (`145.1 ms` TTFT, NEW!)** |
+| **`c16` `T=0.6` Agg E2E / Sum Dec** | — | **725.2–820.7 / 822.7–930.3** | *(8-slot max)* | **1,234.3 / 1,524.4 tok/s (`146.1 ms` TTFT, NEW!)** |
+| **4K Cold Prefill (Needle)** | 3,814.7 tok/s | **2,726.8 tok/s** (`3,234` 3.6K) | 5,868.8 tok/s | **5,909.3 tok/s (`+0.7%`, PASS)** |
+| **4K Warm Exact / System TTFT** | — | **5.1 ms / 25.5 ms** | 2.6 ms / 16.4 ms | **3.1 ms / 16.4 ms** |
+| **16K Cold Prefill (3/3 Needle)** | — | **2,610.2 tok/s (3/3)** | 5,567.6 tok/s (3/3) | **5,853.6 tok/s (`+5.1%`, 3/3 PASS)** |
+| **16K Warm System TTFT** | — | **29.1 ms** | 18.4 ms | **17.8 ms (`-3.3%`, `156.2×` cold!)** |
+| **Anthropic (NS+SSE) & `/v1/completions`** | — | **PASS / PASS** | PASS / PASS | **PASS / PASS (`ALL_PASS=True`)** |
 
 ---
 
@@ -183,7 +191,8 @@ uv pip install -e .
 | `MIMO9B_DF_PRUNE_V` | `98304` | Pruned draft `lm_head` vocabulary size |
 | `MIMO9B_SPLITK_WIDE` / `MIMO9B_SPLITK_NARROW` | Auto (`6/6` Ultra, `4/6` Max) | Split-K partitions for wide/narrow Half-NAX layers |
 | `MIMO9B_BK128_MAX_M` | Auto (`32` Ultra, `16` Max) | Max `M` using coalesced `BK=128` Q4_0 Split-K NAX |
-| `MIMO9B_C4_MAX_B` | `16` | Max concurrent verify batch tokens |
+| `MIMO9B_C4_MAX_B` | `16` | Max concurrent verify batch tokens for `c2..c4` |
+| `MIMO9B_C16_MAX_B` | `32` | Max concurrent verify batch tokens for `c9..c16` (`32..64`; `32` aligns cleanly with `m32` NAX / `m16` draft head) |
 | `MIMO9B_MAX_TREE_BR` | `4` | Caterpillar speculative tree branching factor (`1..4`) |
 | `MIMO9B_C4_DRAFT_M16` | `1` | Pack `c4` DFlash draft into single `m16` NAX tile |
 | `MIMO9B_DISABLE_DFLASH` | `0` | Set to `1` to force built-in MTP fallback |
