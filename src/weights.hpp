@@ -7,12 +7,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace mimo9b {
 
@@ -182,7 +186,9 @@ struct Mimo9BWeights {
     MtpWeights mtp;
     DFlashWeights dflash;
 
-    bool load(const std::string& model_dir, MetalArena& arena, const std::string& dflash_dir = "") {
+    bool load(const std::string& model_dir, MetalArena& arena, const std::string& dflash_dir = "",
+              MMPipeline* first_touch_pso = nullptr,
+              const std::function<void()>& on_parallel_during_pread = nullptr) {
         auto t0 = std::chrono::steady_clock::now();
         SafetensorsIndex idx;
         if (!idx.load_directory(model_dir)) return false;
@@ -334,9 +340,19 @@ struct Mimo9BWeights {
             if (!queue_mlp(l0 + "mlp", ml.mlp)) return false;
         }
 
+        // CRITICAL Weight-Integrity Fix (Move 37 R9):
+        // Commit & GPU first-touch base weight slabs BEFORE parallel pread populates them!
+        // (Previously first_touch_all() ran AFTER W_.load(), zeroing 8 bytes of every 16 KiB page!)
+        arena.commit_and_first_touch(first_touch_pso);
+
+        // Move 37 R9 Parallel Boot Pipeline: overlap KV/runtime arena alloc + s_arena_ first-touch
+        // behind pure-POSIX parallel pread (zero Metal API calls in workers)!
+        std::thread bg_rt;
+        if (on_parallel_during_pread) bg_rt = std::thread(on_parallel_during_pread);
+
         // Parallel multi-threaded file pread + transforms
         std::atomic<size_t> next_job{0};
-        unsigned nthreads = std::min<unsigned>(8, std::max<unsigned>(4, std::thread::hardware_concurrency()));
+        unsigned nthreads = std::min<unsigned>(14, std::max<unsigned>(4, std::thread::hardware_concurrency()));
         std::vector<std::thread> workers;
         for (unsigned t = 0; t < nthreads; ++t) {
             workers.emplace_back([&]() {
@@ -371,6 +387,7 @@ struct Mimo9BWeights {
             });
         }
         for (auto& w : workers) w.join();
+        if (bg_rt.joinable()) bg_rt.join();
 
         // Quantize mtp.fc BF16 [4096, 8192] -> Q8_0 (g32) in parallel!
         if (mtp.present && mtp_fc_ti) {
@@ -447,14 +464,18 @@ struct Mimo9BWeights {
                     q4_jobs.push_back({ti->file_path, ti->file_offset, N, K, (uint8_t*)L.w.cpu_ptr, (uint16_t*)L.s.cpu_ptr});
                     return true;
                 };
+                struct Bf16CopyJob {
+                    std::string file_path;
+                    uint64_t file_offset;
+                    size_t nbytes;
+                    void* dst;
+                };
+                std::vector<Bf16CopyJob> df_bf16_jobs;
                 auto load_df_bf16 = [&](const std::string& name, Slice& out) -> bool {
                     const TensorInfo* ti = find_df(name);
                     if (!ti) { fprintf(stderr, "[dflash] Missing %s\n", name.c_str()); return false; }
                     out = arena.alloc(ti->nbytes);
-                    int fd = ::open(ti->file_path.c_str(), O_RDONLY);
-                    if (fd < 0) return false;
-                    pread_all(fd, out.cpu_ptr, ti->nbytes, ti->file_offset);
-                    ::close(fd);
+                    df_bf16_jobs.push_back({ti->file_path, ti->file_offset, ti->nbytes, out.cpu_ptr});
                     return true;
                 };
 
@@ -507,7 +528,22 @@ struct Mimo9BWeights {
                 }
 
                 if (ok) {
-                    // Parallel BF16 -> Q4_0 (g32, signed [-8..7] stored as q+8 in nibbles)
+                    // Incrementally GPU first-touch ONLY newly-allocated DFlash pages BEFORE writing!
+                    arena.commit_and_first_touch(first_touch_pso);
+                    // Read tiny DFlash BF16 norm vectors from shared fd
+                    {
+                        int fd = -1; std::string cur_fp;
+                        for (const auto& bj : df_bf16_jobs) {
+                            if (bj.file_path != cur_fp) {
+                                if (fd >= 0) ::close(fd);
+                                fd = ::open(bj.file_path.c_str(), O_RDONLY);
+                                cur_fp = bj.file_path;
+                            }
+                            if (fd >= 0) pread_all(fd, bj.dst, bj.nbytes, bj.file_offset);
+                        }
+                        if (fd >= 0) ::close(fd);
+                    }
+                    // Move 37 R9: ARM NEON Vectorized Parallel BF16 -> Q4_0 (g32, signed [-8..7] stored as q+8 in nibbles)
                     std::atomic<size_t> next_q{0};
                     std::vector<std::thread> dfw;
                     for (unsigned t = 0; t < nthreads; ++t) {
@@ -535,9 +571,40 @@ struct Mimo9BWeights {
                                     uint8_t* dw = jb.dst_w + (size_t)row * kw_b;
                                     uint16_t* ds = jb.dst_s + (size_t)row * kg;
                                     for (uint32_t g = 0; g < kg; ++g) {
+                                        const uint16_t* gp = src + (size_t)g * 32u;
+                                        uint8_t* dg = dw + (size_t)g * 16u;
+#if defined(__aarch64__)
+                                        float32x4_t v0 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp +  0u), 16));
+                                        float32x4_t v1 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp +  4u), 16));
+                                        float32x4_t v2 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp +  8u), 16));
+                                        float32x4_t v3 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp + 12u), 16));
+                                        float32x4_t v4 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp + 16u), 16));
+                                        float32x4_t v5 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp + 20u), 16));
+                                        float32x4_t v6 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp + 24u), 16));
+                                        float32x4_t v7 = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(gp + 28u), 16));
+                                        float32x4_t mx0 = vmaxq_f32(vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1)), vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3)));
+                                        float32x4_t mx1 = vmaxq_f32(vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5)), vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7)));
+                                        float amax = vmaxvq_f32(vmaxq_f32(mx0, mx1));
+                                        float sc = (amax > 1e-12f) ? (amax / 7.0f) : 0.0f;
+                                        float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                                        ds[g] = f32_to_fp16_w(sc);
+                                        float32x4_t vinv = vdupq_n_f32(inv);
+                                        int32x4_t vlo = vdupq_n_s32(-8), vhi = vdupq_n_s32(7), v8 = vdupq_n_s32(8);
+                                        auto q4 = [&](float32x4_t v) -> int32x4_t {
+                                            return vaddq_s32(vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(v, vinv)), vlo), vhi), v8);
+                                        };
+                                        int32_t qbuf[32];
+                                        vst1q_s32(qbuf +  0, q4(v0)); vst1q_s32(qbuf +  4, q4(v1));
+                                        vst1q_s32(qbuf +  8, q4(v2)); vst1q_s32(qbuf + 12, q4(v3));
+                                        vst1q_s32(qbuf + 16, q4(v4)); vst1q_s32(qbuf + 20, q4(v5));
+                                        vst1q_s32(qbuf + 24, q4(v6)); vst1q_s32(qbuf + 28, q4(v7));
+                                        for (uint32_t j = 0; j < 16u; ++j) {
+                                            dg[j] = (uint8_t)((qbuf[2u * j] & 0xFu) | ((qbuf[2u * j + 1u] & 0xFu) << 4));
+                                        }
+#else
                                         float vals[32], amax = 0.0f;
                                         for (uint32_t j = 0; j < 32; ++j) {
-                                            float v = bf16_to_f32_w(src[g * 32u + j]);
+                                            float v = bf16_to_f32_w(gp[j]);
                                             vals[j] = v;
                                             float av = std::fabs(v);
                                             if (av > amax) amax = av;
@@ -545,12 +612,12 @@ struct Mimo9BWeights {
                                         float sc = (amax > 1e-12f) ? (amax / 7.0f) : 0.0f;
                                         float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
                                         ds[g] = f32_to_fp16_w(sc);
-                                        uint8_t* dg = dw + (size_t)g * 16u;
                                         for (uint32_t j = 0; j < 16; ++j) {
                                             int q0 = std::max(-8, std::min(7, (int)std::lrintf(vals[2u * j + 0u] * inv))) + 8;
                                             int q1 = std::max(-8, std::min(7, (int)std::lrintf(vals[2u * j + 1u] * inv))) + 8;
                                             dg[j] = (uint8_t)((q0 & 0xFu) | ((q1 & 0xFu) << 4));
                                         }
+#endif
                                     }
                                 }
                             }

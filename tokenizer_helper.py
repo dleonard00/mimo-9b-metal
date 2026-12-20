@@ -23,7 +23,32 @@ def main():
     full_cache: OrderedDict[str, list[int]] = OrderedDict()
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
     msg_cache: OrderedDict[tuple, list[int]] = OrderedDict()
+    lcp_cache: OrderedDict[str, tuple[list[int], list[int]]] = OrderedDict()  # text -> (ids, end_offsets)
     MAX_CACHE = 32
+    LCP_CACHE = 8
+
+    def _lcp_len(a: str, b: str) -> int:
+        n = min(len(a), len(b))
+        lo, hi = 0, n
+        while lo < hi:
+            mid = (lo + hi + 1) >> 1
+            if a[:mid] == b[:mid]:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    def encode_with_offsets(text: str) -> list[int]:
+        enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
+        ids = enc["input_ids"]
+        offs = enc.get("offset_mapping")
+        if offs and len(offs) == len(ids) and len(text) >= 1024:
+            ends = [o[1] for o in offs]
+            lcp_cache[text] = (ids, ends)
+            lcp_cache.move_to_end(text)
+            if len(lcp_cache) > LCP_CACHE:
+                lcp_cache.popitem(last=False)
+        return ids
 
     def encode_cached(rendered: str) -> list[int]:
         hit = full_cache.get(rendered)
@@ -48,8 +73,32 @@ def main():
                     if len(pref_cache) > MAX_CACHE:
                         pref_cache.popitem(last=False)
                     ids = p_ids + tok.encode(rendered[sp:], add_special_tokens=False)
+            if ids is None and lcp_cache:
+                # Move 37 R9: Offset-mapped newline-invariant LCP prefix cache (exact BPE boundary!)
+                best_k, best_lcp = None, 0
+                for k in reversed(lcp_cache):
+                    if k[:256] != rendered[:256]:
+                        continue
+                    lc = _lcp_len(k, rendered)
+                    if lc > best_lcp:
+                        best_lcp, best_k = lc, k
+                if best_k is not None and best_lcp >= 512:
+                    cut = rendered.rfind("\n", 0, best_lcp)
+                    if cut >= 256:
+                        c_ids, c_ends = lcp_cache[best_k]
+                        target_end = cut + 1
+                        lo, hi = 0, len(c_ends)
+                        while lo < hi:
+                            mid = (lo + hi) >> 1
+                            if c_ends[mid] < target_end:
+                                lo = mid + 1
+                            else:
+                                hi = mid
+                        if lo < len(c_ends) and c_ends[lo] == target_end:
+                            lcp_cache.move_to_end(best_k)
+                            ids = c_ids[: lo + 1] + tok.encode(rendered[target_end:], add_special_tokens=False)
         if ids is None:
-            ids = tok.encode(rendered, add_special_tokens=False)
+            ids = encode_with_offsets(rendered) if len(rendered) >= 1024 else tok.encode(rendered, add_special_tokens=False)
         full_cache[rendered] = ids
         if len(full_cache) > MAX_CACHE:
             full_cache.popitem(last=False)
@@ -74,7 +123,7 @@ def main():
                 prompt = body.get("prompt", "")
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
-                ids = tok.encode(str(prompt), add_special_tokens=False)
+                ids = encode_cached(str(prompt))
                 in_thinking = False
             else:
                 messages = list(body.get("messages") or [])

@@ -42,6 +42,7 @@ public:
         }
         slabs_.clear();
         offsets_.clear();
+        touched_bytes_.clear();
         slab_banks_.clear();
         total_bytes_ = 0;
         total_slab_bytes_ = 0;
@@ -107,6 +108,7 @@ public:
         }
         slabs_.push_back(b);
         offsets_.push_back(aligned);
+        touched_bytes_.push_back(0);
         slab_banks_.push_back(want_bank);
         total_bytes_ += aligned;
         bank_bytes_ += aligned;
@@ -118,8 +120,14 @@ public:
         };
     }
 
-    // Commit residency set AND fault every 16 KiB page from the GPU in UltraFusion striped order
-    // BEFORE CPU pread touches the pages (prevents single-die NUMA bias on 19x 16 GiB slabs!).
+    // Commit residency set only (keep slabs lazy / demand-faulted with 0 upfront GPU page touches).
+    void commit_lazy() {
+        mm_residency_commit(ctx_);
+    }
+
+    // Commit residency set AND incrementally fault every NEW 16 KiB page from the GPU in UltraFusion
+    // striped order BEFORE CPU pread touches the pages! Tracks touched_bytes_ per slab so already-loaded
+    // weights can NEVER be overwritten by subsequent commit_and_first_touch calls!
     void commit_and_first_touch(MMPipeline* first_touch_pso) {
         mm_residency_commit(ctx_);
         if (!first_touch_pso || slabs_.empty()) return;
@@ -127,16 +135,23 @@ public:
         MMArgTable* at = mm_argtable_create(ctx_, 4);
         struct FirstTouchParams {
             uint64_t num_u64;
+            uint32_t start_page;
             uint32_t num_pages;
             uint32_t num_tgs;
+            uint32_t _pad;
         };
         for (size_t i = 0; i < slabs_.size(); ++i) {
             size_t used = offsets_[i];
-            if (used == 0) continue;
+            size_t prev = touched_bytes_[i];
+            if (used <= prev) continue;
             uint64_t num_u64 = used / 8ull;
-            uint32_t num_pages = static_cast<uint32_t>((used + 16383ull) / 16384ull);
+            uint32_t start_page = static_cast<uint32_t>((prev + 16383ull) / 16384ull);
+            uint32_t end_page   = static_cast<uint32_t>((used + 16383ull) / 16384ull);
+            touched_bytes_[i] = used;
+            if (end_page <= start_page) continue;
+            uint32_t num_pages = end_page - start_page;
             uint32_t num_tgs = (num_pages + 255u) / 256u;
-            FirstTouchParams p{num_u64, num_pages, num_tgs};
+            FirstTouchParams p{num_u64, start_page, num_pages, num_tgs, 0u};
 
             mm_cmd_set_bank(ctx_, slab_banks_[i]);
             mm_cmd_begin(ctx_);
@@ -170,6 +185,7 @@ private:
     size_t bank_hint_ = 0;
     std::vector<MMBuffer*> slabs_;
     std::vector<size_t> offsets_;
+    std::vector<size_t> touched_bytes_;
     std::vector<int> slab_banks_;
     size_t total_bytes_ = 0;
     size_t total_slab_bytes_ = 0;
