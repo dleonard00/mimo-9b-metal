@@ -22,10 +22,11 @@ def main():
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
     full_cache: OrderedDict[str, list[int]] = OrderedDict()
     pref_cache: OrderedDict[str, list[int]] = OrderedDict()
+    para_cache: OrderedDict[str, list[int]] = OrderedDict()  # Move 37 R10: 2-Level \n\n BPE Prefix LRU
     msg_cache: OrderedDict[tuple, list[int]] = OrderedDict()
     lcp_cache: OrderedDict[str, tuple[list[int], list[int]]] = OrderedDict()  # text -> (ids, end_offsets)
-    MAX_CACHE = 32
-    LCP_CACHE = 8
+    MAX_CACHE = 64
+    LCP_CACHE = 16
 
     def _lcp_len(a: str, b: str) -> int:
         n = min(len(a), len(b))
@@ -48,6 +49,23 @@ def main():
             lcp_cache.move_to_end(text)
             if len(lcp_cache) > LCP_CACHE:
                 lcp_cache.popitem(last=False)
+            # Populate 2-Level \n\n paragraph-boundary BPE prefix cache at exact verified offset boundaries!
+            p_cut = text.rfind("\n\n", 256, max(256, len(text) - 32))
+            if p_cut >= 256 and p_cut + 2 < len(text) and text[p_cut + 2] != "\n":
+                t_end = p_cut + 2
+                lo, hi = 0, len(ends)
+                while lo < hi:
+                    mid = (lo + hi) >> 1
+                    if ends[mid] < t_end:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                if lo < len(ends) and ends[lo] == t_end:
+                    p_str = text[:t_end]
+                    para_cache[p_str] = ids[: lo + 1]
+                    para_cache.move_to_end(p_str)
+                    if len(para_cache) > MAX_CACHE:
+                        para_cache.popitem(last=False)
         return ids
 
     def encode_cached(rendered: str) -> list[int]:
@@ -73,6 +91,15 @@ def main():
                     if len(pref_cache) > MAX_CACHE:
                         pref_cache.popitem(last=False)
                     ids = p_ids + tok.encode(rendered[sp:], add_special_tokens=False)
+            if ids is None and para_cache:
+                # Move 37 R10: O(1) 2-Level \n\n BPE Prefix LRU lookup (zero LCP scan on warm tail-edits!)
+                p_cut = rendered.rfind("\n\n", 256, max(256, len(rendered) - 32))
+                if p_cut >= 256 and p_cut + 2 < len(rendered) and rendered[p_cut + 2] != "\n":
+                    p_str = rendered[: p_cut + 2]
+                    p_ids = para_cache.get(p_str)
+                    if p_ids is not None:
+                        para_cache.move_to_end(p_str)
+                        ids = p_ids + tok.encode(rendered[p_cut + 2 :], add_special_tokens=False)
             if ids is None and lcp_cache:
                 # Move 37 R9: Offset-mapped newline-invariant LCP prefix cache (exact BPE boundary!)
                 best_k, best_lcp = None, 0

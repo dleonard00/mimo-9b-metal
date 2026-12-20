@@ -13,15 +13,19 @@
 #include "bpe_detok.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #include <algorithm>
 #include <atomic>
@@ -109,59 +113,121 @@ struct ParsedPrompt {
     float top_p = 1.0f;
     int top_k = 0;
     uint64_t seed = 42;
+    bool has_explicit_seed = false;
     std::string req_model;
     std::vector<std::string> stop_strings;
 };
 
+// Move 37 R10: 8-Worker Thread-Safe posix_spawn (FD_CLOEXEC) TokenizerPool + C++ Exact-Body LRU Cache!
 class TokenizerClient {
 public:
-    pid_t pid_ = -1;
-    int to_child_ = -1;
-    int from_child_ = -1;
-    FILE* from_fp_ = nullptr;
-    std::mutex mu_;
+    struct Worker {
+        pid_t pid = -1;
+        int to_child = -1;
+        int from_child = -1;
+        FILE* from_fp = nullptr;
+        std::mutex mu;
+    };
+    static constexpr size_t CACHE_CAP = 64;
+    struct CacheEntry {
+        std::string key;
+        ParsedPrompt val;
+        uint64_t lru = 0;
+    };
+
+    std::vector<std::unique_ptr<Worker>> workers_;
+    std::atomic<uint32_t> rr_{0};
+    std::mutex cache_mu_;
+    std::vector<CacheEntry> cache_;
+    uint64_t cache_tick_ = 0;
 
     ~TokenizerClient() { stop(); }
 
-    bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
+    static bool start_one(Worker& w, const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
         int p_in[2], p_out[2];
-        if (pipe(p_in) != 0 || pipe(p_out) != 0) return false;
-        pid_t pid = fork();
-        if (pid < 0) return false;
-        if (pid == 0) {
-            dup2(p_in[0], STDIN_FILENO);
-            dup2(p_out[1], STDOUT_FILENO);
-            close(p_in[0]); close(p_in[1]);
-            close(p_out[0]); close(p_out[1]);
-            const char* argv[] = {py_bin.c_str(), helper_script.c_str(), model_dir.c_str(), nullptr};
-            execv(py_bin.c_str(), (char* const*)argv);
-            _exit(127);
-        }
+        if (pipe(p_in) != 0) return false;
+        if (pipe(p_out) != 0) { close(p_in[0]); close(p_in[1]); return false; }
+        // FD_CLOEXEC on ALL 4 pipe ends prevents concurrent posix_spawn workers from inheriting sibling pipes!
+        fcntl(p_in[0],  F_SETFD, FD_CLOEXEC);
+        fcntl(p_in[1],  F_SETFD, FD_CLOEXEC);
+        fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
+        fcntl(p_out[1], F_SETFD, FD_CLOEXEC);
+
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, p_in[0], STDIN_FILENO);
+        posix_spawn_file_actions_adddup2(&fa, p_out[1], STDOUT_FILENO);
+
+        const char* argv[] = {py_bin.c_str(), helper_script.c_str(), model_dir.c_str(), nullptr};
+        pid_t pid = -1;
+        int rc = posix_spawn(&pid, py_bin.c_str(), &fa, nullptr, (char* const*)argv, environ);
+        posix_spawn_file_actions_destroy(&fa);
         close(p_in[0]);
         close(p_out[1]);
-        pid_ = pid;
-        to_child_ = p_in[1];
-        from_child_ = p_out[0];
-        from_fp_ = fdopen(from_child_, "r");
-        if (!from_fp_) return false;
-        char buf[256];
-        if (!fgets(buf, sizeof(buf), from_fp_) || strncmp(buf, "READY", 5) != 0) {
-            fprintf(stderr, "[mimo9b-http] tokenizer_helper failed to become READY\n");
+        if (rc != 0 || pid <= 0) {
+            close(p_in[1]);
+            close(p_out[0]);
             return false;
         }
-        fprintf(stderr, "[mimo9b-http] Prompt tokenizer helper READY (pid=%d)\n", (int)pid_);
+        w.pid = pid;
+        w.to_child = p_in[1];
+        w.from_child = p_out[0];
+        w.from_fp = fdopen(w.from_child, "r");
+        if (!w.from_fp) return false;
+        char buf[256];
+        if (!fgets(buf, sizeof(buf), w.from_fp) || strncmp(buf, "READY", 5) != 0) {
+            return false;
+        }
         return true;
     }
 
-    void stop() {
-        if (to_child_ >= 0) { close(to_child_); to_child_ = -1; }
-        if (from_fp_) { fclose(from_fp_); from_fp_ = nullptr; from_child_ = -1; }
-        if (pid_ > 0) {
-            kill(pid_, SIGTERM);
-            int st = 0;
-            waitpid(pid_, &st, 0);
-            pid_ = -1;
+    bool start(const std::string& py_bin, const std::string& helper_script, const std::string& model_dir) {
+        int n_workers = 4;
+        if (const char* nw = std::getenv("MIMO9B_TOK_WORKERS")) {
+            n_workers = std::max(1, std::min(16, std::atoi(nw)));
         }
+        workers_.resize((size_t)n_workers);
+        std::vector<std::atomic<bool>> oks((size_t)n_workers);
+        std::vector<std::thread> ths;
+        ths.reserve((size_t)n_workers);
+        for (int i = 0; i < n_workers; ++i) {
+            workers_[i] = std::make_unique<Worker>();
+            oks[i].store(false);
+            ths.emplace_back([&, i]() {
+                oks[i].store(start_one(*workers_[i], py_bin, helper_script, model_dir));
+            });
+        }
+        for (auto& t : ths) t.join();
+        std::vector<std::unique_ptr<Worker>> live;
+        for (int i = 0; i < n_workers; ++i) {
+            if (oks[i].load()) live.push_back(std::move(workers_[i]));
+            else if (workers_[i]) stop_one(*workers_[i]);
+        }
+        workers_ = std::move(live);
+        if (workers_.empty()) {
+            fprintf(stderr, "[mimo9b-http] tokenizer_helper pool failed to start any worker\n");
+            return false;
+        }
+        fprintf(stderr, "[mimo9b-http] Prompt TokenizerPool READY (%zu parallel posix_spawn workers, C++ exact-body LRU=%zu)\n",
+                workers_.size(), CACHE_CAP);
+        return true;
+    }
+
+    static void stop_one(Worker& w) {
+        if (w.to_child >= 0) { close(w.to_child); w.to_child = -1; }
+        if (w.from_fp) { fclose(w.from_fp); w.from_fp = nullptr; w.from_child = -1; }
+        else if (w.from_child >= 0) { close(w.from_child); w.from_child = -1; }
+        if (w.pid > 0) {
+            kill(w.pid, SIGTERM);
+            int st = 0;
+            waitpid(w.pid, &st, 0);
+            w.pid = -1;
+        }
+    }
+
+    void stop() {
+        for (auto& w : workers_) if (w) stop_one(*w);
+        workers_.clear();
     }
 
     static bool write_all(int fd, const char* data, size_t len) {
@@ -175,7 +241,28 @@ public:
     }
 
     ParsedPrompt parse_and_tokenize(const std::string& raw_body, const char* endpoint) {
+        // Move 37 R10: O(1) C++ Exact-Body LRU Cache (~0.01 ms on exact repeat, 0 Python pipe hops!)
+        std::string ckey;
+        ckey.reserve(raw_body.size() + 16);
+        ckey.append(endpoint).push_back('|');
+        ckey.append(raw_body);
+        {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            for (auto& ce : cache_) {
+                if (ce.key.size() == ckey.size() && ce.key == ckey) {
+                    ce.lru = ++cache_tick_;
+                    ParsedPrompt hit = ce.val;
+                    if (!hit.has_explicit_seed && hit.temperature > 1e-6f) {
+                        hit.seed = ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFFFFFull) ^
+                                   (rr_.fetch_add(1, std::memory_order_relaxed) * 0x9E3779B97F4A7C15ull);
+                    }
+                    return hit;
+                }
+            }
+        }
+
         ParsedPrompt res;
+        if (workers_.empty()) { res.error = "tokenizer pool unavailable"; return res; }
         std::string line;
         line.reserve(raw_body.size() + 40);
         bool injected = false;
@@ -194,17 +281,31 @@ public:
         }
         line.push_back('\n');
 
-        std::string resp;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (to_child_ < 0 || !from_fp_) { res.error = "tokenizer helper unavailable"; return res; }
-            if (!write_all(to_child_, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
-            char* lbuf = nullptr;
-            size_t cap = 0;
-            ssize_t n = getline(&lbuf, &cap, from_fp_);
-            if (n > 0) resp.assign(lbuf, (size_t)n);
-            free(lbuf);
+        // Pick least-contended worker via try_lock probe before round-robin fallback
+        size_t nw = workers_.size();
+        size_t start_idx = rr_.fetch_add(1, std::memory_order_relaxed) % nw;
+        Worker* picked = nullptr;
+        std::unique_lock<std::mutex> wlk;
+        for (size_t k = 0; k < nw; ++k) {
+            Worker* cand = workers_[(start_idx + k) % nw].get();
+            std::unique_lock<std::mutex> try_lk(cand->mu, std::try_to_lock);
+            if (try_lk.owns_lock()) { picked = cand; wlk = std::move(try_lk); break; }
         }
+        if (!picked) {
+            picked = workers_[start_idx].get();
+            wlk = std::unique_lock<std::mutex>(picked->mu);
+        }
+
+        std::string resp;
+        if (picked->to_child < 0 || !picked->from_fp) { res.error = "tokenizer worker unavailable"; return res; }
+        if (!write_all(picked->to_child, line.data(), line.size())) { res.error = "pipe write failed"; return res; }
+        char* lbuf = nullptr;
+        size_t cap = 0;
+        ssize_t n = getline(&lbuf, &cap, picked->from_fp);
+        if (n > 0) resp.assign(lbuf, (size_t)n);
+        free(lbuf);
+        wlk.unlock();
+
         if (resp.empty()) { res.error = "empty tokenizer response"; return res; }
         if (resp.find("\"error\"") != std::string::npos) {
             res.error = resp;
@@ -222,18 +323,29 @@ public:
             return p;
         };
 
+        // Fast inline ASCII integer parser for ids array (~10x faster than strtol on 16K prompts!)
         size_t p = find_val("ids");
         if (p == std::string::npos || resp[p] != '[') { res.error = "missing ids"; return res; }
         ++p;
-        while (p < resp.size()) {
-            BpeDetokenizer::skip_ws(resp, p);
-            if (p >= resp.size() || resp[p] == ']') break;
-            if (resp[p] == ',') { ++p; continue; }
-            char* endp = nullptr;
-            long v = std::strtol(resp.c_str() + p, &endp, 10);
-            if (!endp || endp == resp.c_str() + p) break;
-            res.ids.push_back((int32_t)v);
-            p = (size_t)(endp - resp.c_str());
+        const char* rp = resp.data();
+        const size_t rlen = resp.size();
+        res.ids.reserve(std::max<size_t>(32, rlen / 6));
+        while (p < rlen) {
+            unsigned char ch = (unsigned char)rp[p];
+            if (ch == ']') break;
+            if (ch >= '0' && ch <= '9') {
+                int32_t v = (int32_t)(ch - '0');
+                ++p;
+                while (p < rlen) {
+                    unsigned char d = (unsigned char)rp[p];
+                    if (d < '0' || d > '9') break;
+                    v = v * 10 + (int32_t)(d - '0');
+                    ++p;
+                }
+                res.ids.push_back(v);
+            } else {
+                ++p;
+            }
         }
         if ((p = find_val("in_thinking")) != std::string::npos) res.in_thinking = (resp.compare(p, 4, "true") == 0);
         if ((p = find_val("stream")) != std::string::npos) res.stream = (resp.compare(p, 4, "true") == 0);
@@ -247,6 +359,7 @@ public:
         }
         if ((p = find_val("seed")) != std::string::npos && resp.compare(p, 4, "null") != 0) {
             res.seed = (uint64_t)std::strtoull(resp.c_str() + p, nullptr, 10);
+            res.has_explicit_seed = true;
         } else {
             res.seed = (res.temperature > 1e-6f)
                 ? ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFFFFFull)
@@ -264,6 +377,18 @@ public:
             }
         }
         res.ok = !res.ids.empty();
+        if (res.ok) {
+            std::lock_guard<std::mutex> clk(cache_mu_);
+            if (cache_.size() < CACHE_CAP) {
+                cache_.push_back({std::move(ckey), res, ++cache_tick_});
+            } else {
+                auto vic = std::min_element(cache_.begin(), cache_.end(),
+                                            [](const CacheEntry& a, const CacheEntry& b) { return a.lru < b.lru; });
+                vic->key = std::move(ckey);
+                vic->val = res;
+                vic->lru = ++cache_tick_;
+            }
+        }
         return res;
     }
 };
@@ -310,7 +435,7 @@ struct MimoThinkState {
 // ============================================================================
 struct StreamEvent {
     enum Type { TOKENS, DONE } type = TOKENS;
-    int32_t toks[64] = {};
+    int32_t toks[128] = {};
     int n_toks = 0;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -484,16 +609,26 @@ public:
                 if (stop_flag.load()) return;
                 if (pending.empty()) break;
 
-                // Move 37 R6/R7: Zero-penalty burst coalescing (0.0 ms on c1 where inflight_tok == 0!)
-                if (pending.size() < free_slots.size() && inflight_tok.load(std::memory_order_acquire) > 0) {
+                // Move 37 R10: Atomic accept()->TokGuard coalescing + 3ms burst-only grace (0.000ms c1 penalty!)
+                if (pending.size() < free_slots.size() &&
+                    (inflight_tok.load(std::memory_order_acquire) > 0 || (active.empty() && pending.size() >= 2u))) {
                     auto t_coal = std::chrono::steady_clock::now();
-                    while (pending.size() < free_slots.size() &&
-                           inflight_tok.load(std::memory_order_acquire) > 0 &&
-                           !stop_flag.load()) {
-                        auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t_coal).count();
-                        int64_t limit_us = (pending.size() >= 16u) ? 9000 : ((pending.size() >= 8u) ? 5500 : 3500);
-                        if (elapsed_us >= limit_us) break;
+                    auto t_quiet = t_coal;
+                    size_t last_sz = pending.size();
+                    while (pending.size() < free_slots.size() && !stop_flag.load()) {
+                        auto now = std::chrono::steady_clock::now();
+                        int infl = inflight_tok.load(std::memory_order_acquire);
+                        if (pending.size() != last_sz) { last_sz = pending.size(); t_quiet = now; }
+                        auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - t_coal).count();
+                        auto quiet_us   = std::chrono::duration_cast<std::chrono::microseconds>(now - t_quiet).count();
+                        if (infl > 0) {
+                            int64_t limit_us = (pending.size() >= 16u) ? 14000 : ((pending.size() >= 8u) ? 8000 : 4500);
+                            if (elapsed_us >= limit_us) break;
+                        } else if (active.empty() && pending.size() >= 2u) {
+                            if (quiet_us >= 3000 || elapsed_us >= 14000) break;
+                        } else {
+                            break;
+                        }
                         pend_cv.wait_for(lk, std::chrono::microseconds(250));
                     }
                 }
@@ -505,8 +640,11 @@ public:
             }
             if (to_admit.empty()) continue;
 
-            // Partition into cold short prompts (batched prefill) vs long/prefix-hit prompts (serial prefill)
-            std::vector<std::shared_ptr<GenRequest>> batch_reqs, serial_reqs;
+            // Partition into cold short prompts (multi-chunk batched prefill <= max_bat_toks) vs long/prefix-hit (serial)
+            std::vector<std::vector<std::shared_ptr<GenRequest>>> batch_groups;
+            std::vector<std::shared_ptr<GenRequest>> cur_batch, serial_reqs;
+            uint32_t max_bat_toks = (eng->c64_spec_ == 0u && to_admit.size() > 32u)
+                                  ? Mimo9BEngine::MAX_CHUNK : Mimo9BEngine::MAX_DF_CAP_ROWS;
             uint32_t batch_tok_sum = 0u;
             for (auto& req : to_admit) {
                 uint32_t plen = (uint32_t)req->prompt_ids.size();
@@ -517,22 +655,26 @@ public:
                     req->push_event(done);
                     continue;
                 }
-                if (plen <= 256u && !eng->has_prefix_hit(req->prompt_ids.data(), plen) &&
-                    batch_tok_sum + plen <= Mimo9BEngine::MAX_CHUNK &&
-                    batch_reqs.size() < Mimo9BEngine::MAX_SLOTS) {
+                if (plen <= 256u && !eng->has_prefix_hit(req->prompt_ids.data(), plen)) {
+                    if (!cur_batch.empty() && (batch_tok_sum + plen > max_bat_toks ||
+                                               cur_batch.size() >= Mimo9BEngine::MAX_SLOTS)) {
+                        batch_groups.push_back(std::move(cur_batch));
+                        cur_batch.clear();
+                        batch_tok_sum = 0u;
+                    }
                     batch_tok_sum += plen;
-                    batch_reqs.push_back(std::move(req));
+                    cur_batch.push_back(std::move(req));
                 } else {
                     serial_reqs.push_back(std::move(req));
                 }
             }
+            if (!cur_batch.empty()) batch_groups.push_back(std::move(cur_batch));
 
-            if (batch_reqs.size() == 1u) {
-                serial_reqs.insert(serial_reqs.begin(), std::move(batch_reqs[0]));
-                batch_reqs.clear();
-            }
-
-            if (batch_reqs.size() >= 2u) {
+            for (auto& batch_reqs : batch_groups) {
+                if (batch_reqs.size() == 1u) {
+                    serial_reqs.insert(serial_reqs.begin(), std::move(batch_reqs[0]));
+                    continue;
+                }
                 uint32_t nb = (uint32_t)batch_reqs.size();
                 uint32_t sids_b[Mimo9BEngine::MAX_SLOTS];
                 const int32_t* toks_b[Mimo9BEngine::MAX_SLOTS];
@@ -609,7 +751,7 @@ public:
                 sl.prompt_tokens = plen;
                 sl.cached_tokens = cached;
                 bool done_now = handle_tokens(sl, &first_tok, 1);
-                if (plen >= 128u) {
+                if (plen >= 128u && cached < plen) {
                     eng->slot_save_prefix(sid);
                 }
                 sync_stats();
@@ -625,7 +767,7 @@ public:
 
     void run() {
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-        int32_t out_c1[64];
+        int32_t out_c1[128];
         int32_t cnt_c1 = 0;
         int32_t sids[Mimo9BEngine::MAX_SLOTS];
         int32_t out_batch[Mimo9BEngine::MAX_SLOTS * 16];
@@ -657,7 +799,7 @@ public:
                 ActiveSlot& sl = it->second;
                 int rem = sl.req->max_tokens - (int)sl.gen_tokens;
                 cnt_c1 = 0;
-                int rc = eng->step_c1(sid, rem, out_c1, &cnt_c1, 64);
+                int rc = eng->step_c1(sid, rem, out_c1, &cnt_c1, 128);
                 sync_stats();
                 if (rc != 0 || cnt_c1 <= 0 || handle_tokens(sl, out_c1, cnt_c1)) {
                     release_slot_id(sid);
@@ -903,14 +1045,24 @@ static std::string make_models_json(ServerCtx* sc) {
 
 struct TokGuard {
     std::atomic<int>& c;
-    explicit TokGuard(std::atomic<int>& x) : c(x) { c.fetch_add(1, std::memory_order_acq_rel); }
-    ~TokGuard() { c.fetch_sub(1, std::memory_order_acq_rel); }
+    bool active = true;
+    explicit TokGuard(std::atomic<int>& x, bool adopt = false) : c(x), active(true) {
+        if (!adopt) c.fetch_add(1, std::memory_order_acq_rel);
+    }
+    void release() {
+        if (active) { c.fetch_sub(1, std::memory_order_acq_rel); active = false; }
+    }
+    ~TokGuard() { release(); }
 };
 
-static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
+static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, TokGuard* accept_tg) {
     ParsedPrompt pp;
-    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "openai"); }
+    std::unique_ptr<TokGuard> local_tg;
+    TokGuard* tg = (accept_tg && accept_tg->active) ? accept_tg : nullptr;
+    if (!tg) { local_tg = std::make_unique<TokGuard>(sc->worker->inflight_tok); tg = local_tg.get(); }
+    pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
     if (!pp.ok) {
+        tg->release();
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
 
@@ -924,6 +1076,8 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tg->release();
+    sc->worker->pend_cv.notify_one();
 
     std::string req_id = gen_hex_id("chatcmpl-", 20);
     long long created = (long long)time(nullptr);
@@ -1070,10 +1224,14 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req) {
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
-static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req) {
+static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& req, TokGuard* accept_tg) {
     ParsedPrompt pp;
-    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "completions"); }
+    std::unique_ptr<TokGuard> local_tg;
+    TokGuard* tg = (accept_tg && accept_tg->active) ? accept_tg : nullptr;
+    if (!tg) { local_tg = std::make_unique<TokGuard>(sc->worker->inflight_tok); tg = local_tg.get(); }
+    pp = sc->tok_client->parse_and_tokenize(req.body, "completions");
     if (!pp.ok) {
+        tg->release();
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
 
@@ -1087,6 +1245,8 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     greq->in_thinking = false;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tg->release();
+    sc->worker->pend_cv.notify_one();
 
     std::string req_id = gen_hex_id("cmpl-", 20);
     long long created = (long long)time(nullptr);
@@ -1197,10 +1357,14 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
-static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req) {
+static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req, TokGuard* accept_tg) {
     ParsedPrompt pp;
-    { TokGuard tg(sc->worker->inflight_tok); pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic"); }
+    std::unique_ptr<TokGuard> local_tg;
+    TokGuard* tg = (accept_tg && accept_tg->active) ? accept_tg : nullptr;
+    if (!tg) { local_tg = std::make_unique<TokGuard>(sc->worker->inflight_tok); tg = local_tg.get(); }
+    pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
     if (!pp.ok) {
+        tg->release();
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
 
@@ -1214,6 +1378,8 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     greq->in_thinking = pp.in_thinking;
     greq->stop_strings = std::move(pp.stop_strings);
     sc->worker->submit(greq);
+    tg->release();
+    sc->worker->pend_cv.notify_one();
 
     std::string msg_id = gen_hex_id("msg_", 20);
     std::string esc_model = json_escape(pp.req_model.empty() ? sc->model_name : pp.req_model);
@@ -1358,7 +1524,9 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
     return send_http_json(fd, 200, "OK", body, req.keep_alive);
 }
 
-static void handle_client(int fd, ServerCtx* sc) {
+static void handle_client(int fd, ServerCtx* sc, bool adopted_guard) {
+    TokGuard accept_tg(sc->worker->inflight_tok, true);
+    if (!adopted_guard) accept_tg.active = false;
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     std::string rbuf;
@@ -1368,20 +1536,25 @@ static void handle_client(int fd, ServerCtx* sc) {
         if (!read_http_request(fd, rbuf, req)) break;
         bool ok = false;
         if (req.method == "GET" && req.path == "/health") {
+            accept_tg.release();
             ok = send_http_json(fd, 200, "OK", make_health_json(sc, true), req.keep_alive);
         } else if (req.method == "GET" && req.path == "/stats") {
+            accept_tg.release();
             ok = send_http_json(fd, 200, "OK", make_health_json(sc, false), req.keep_alive);
         } else if (req.method == "GET" && req.path == "/v1/models") {
+            accept_tg.release();
             ok = send_http_json(fd, 200, "OK", make_models_json(sc), req.keep_alive);
         } else if (req.method == "POST" && req.path == "/v1/chat/completions") {
-            ok = handle_openai_chat(fd, sc, req);
+            ok = handle_openai_chat(fd, sc, req, &accept_tg);
         } else if (req.method == "POST" && req.path == "/v1/completions") {
-            ok = handle_openai_completions(fd, sc, req);
+            ok = handle_openai_completions(fd, sc, req, &accept_tg);
         } else if (req.method == "POST" && req.path == "/v1/messages") {
-            ok = handle_anthropic_messages(fd, sc, req);
+            ok = handle_anthropic_messages(fd, sc, req, &accept_tg);
         } else {
+            accept_tg.release();
             ok = send_http_json(fd, 404, "Not Found", "{\"error\":\"not found\"}", req.keep_alive);
         }
+        accept_tg.release();
         if (!ok || !req.keep_alive) break;
     }
     ::close(fd);
@@ -1507,7 +1680,8 @@ int main(int argc, char** argv) {
             if (g_shutdown.load()) break;
             continue;
         }
-        std::thread(handle_client, cfd, &sc).detach();
+        worker.inflight_tok.fetch_add(1, std::memory_order_acq_rel);
+        std::thread(handle_client, cfd, &sc, true).detach();
     }
 
     worker.shutdown();

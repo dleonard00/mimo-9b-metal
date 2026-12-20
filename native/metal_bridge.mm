@@ -717,6 +717,43 @@ int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket) {
     return 0;
 }
 
+uint64_t mm_cmd_submit_event(MMContext* ctx) {
+    if (!ctx) return 0;
+    @autoreleasepool {
+        [ctx->cmdbuf endCommandBuffer];
+        id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+        uint64_t ticket = ++ctx->event_counter;
+        [ctx->queue commit:cbs count:1];
+        [ctx->queue signalEvent:ctx->event value:ticket];
+        return ticket;
+    }
+}
+
+void mm_cmd_queue_wait_event(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return;
+    [ctx->queue waitForEvent:ctx->event value:ticket];
+}
+
+int mm_cmd_wait_event(MMContext* ctx, uint64_t ticket) {
+    if (!ctx || ticket == 0) return 0;
+    if (ctx->event.signaledValue >= ticket) return 0;
+    uint64_t spin_start = monotonic_ns();
+    while (ctx->event.signaledValue < ticket) {
+        if ((monotonic_ns() - spin_start) > 12000000ULL) {
+            if (![ctx->event waitUntilSignaledValue:ticket timeoutMS:60000]) {
+                fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s) ticket=%llu\n",
+                        (unsigned long long)ticket);
+                return -1;
+            }
+            break;
+        }
+        #if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+        #endif
+    }
+    return 0;
+}
+
 void mm_set_qos_interactive(void) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);

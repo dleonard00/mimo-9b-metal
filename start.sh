@@ -97,15 +97,15 @@ LOG_FILE="$LOG_DIR/server-${PORT}.log"
 PID_FILE="$LOG_DIR/server-${PORT}.pid"
 URL="http://127.0.0.1:${PORT}"
 
-# Auto-detect GPU core count so M5 Ultra (80 cores) gets Move 37 R8 Split-K 6/6 + BK128 M<=64 + 64 lazy slots while M5 Max (40 cores) keeps 4/6/16 + 32 slots
+# Auto-detect GPU core count so M5 Ultra (80 cores) gets Move 37 R10 Split-K 6/6 + Single-Pass BM=128/256 + 64 lazy slots while M5 Max (40 cores) keeps 4/6/16 + 32 slots
 GPU_CORES="$(ioreg -rc AGXAccelerator -d 2 2>/dev/null | awk -F= '/"gpu-core-count"/{gsub(/[^0-9]/,"",$2); v=$2} END{print v+0}' || true)"
 if [[ "${GPU_CORES:-0}" -ge 60 ]]; then
-  DEF_SW=6; DEF_SN=6; DEF_BM=64; DEF_C16=64; DEF_C32=64; DEF_SLOTS=64
+  DEF_SW=6; DEF_SN=6; DEF_BM=128; DEF_C16=64; DEF_C32=64; DEF_C64_SPEC=0; DEF_SLOTS=64
 else
-  DEF_SW=4; DEF_SN=6; DEF_BM=16; DEF_C16=32; DEF_C32=32; DEF_SLOTS=32
+  DEF_SW=4; DEF_SN=6; DEF_BM=16; DEF_C16=32; DEF_C32=32; DEF_C64_SPEC=0; DEF_SLOTS=32
 fi
 
-# Tuned defaults (Move 37 R8 Winner: 16KB DB 8-SG Swizzled Prefill + BN64-BK64 m64 Narrow/LM + Longest-Suffix K=63 PLD + 64 Lazy Slots + c64 Adaptive Spec-Bypass)
+# Tuned defaults (Move 37 R10 Winner: Single-Pass BM=128/256 Batched DFlash + 8-Worker posix_spawn TokenizerPool + Zero-Blit 3D Ragged GDN + Shared-KV GQA-4 + Zero-Split Inline GDN Checkpoint + MTL4 waitForEvent CB Chaining)
 export MIMO9B_SLOTS="${MIMO9B_SLOTS:-$DEF_SLOTS}"
 export MIMO9B_DF_OPT="${MIMO9B_DF_OPT:-1}"
 export MIMO9B_DF_ALPHA="${MIMO9B_DF_ALPHA:-1.0}"
@@ -120,6 +120,7 @@ export MIMO9B_DF_L5_TRUNC="${MIMO9B_DF_L5_TRUNC:-1}"
 export MIMO9B_C4_MAX_B="${MIMO9B_C4_MAX_B:-16}"
 export MIMO9B_C16_MAX_B="${MIMO9B_C16_MAX_B:-$DEF_C16}"
 export MIMO9B_C32_MAX_B="${MIMO9B_C32_MAX_B:-$DEF_C32}"
+export MIMO9B_C64_SPEC="${MIMO9B_C64_SPEC:-$DEF_C64_SPEC}"
 export MIMO9B_MAX_TREE_BR="${MIMO9B_MAX_TREE_BR:-4}"
 export MIMO9B_C4_DRAFT_M16="${MIMO9B_C4_DRAFT_M16:-1}"
 
