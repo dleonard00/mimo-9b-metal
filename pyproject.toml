@@ -3,6 +3,8 @@ name = "mimo-9b-metal"
 version = "1.0.0"
 description = "Bare-metal Metal 4.1 + NAX inference engine & HTTP server for MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit"
 requires-python = ">=3.12"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.34.0",
