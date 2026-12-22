@@ -1,5 +1,7 @@
 # mimo-9b-metal
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **`MiMo-V2.6-Distill-Qwen-9B-4bit`**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the 32-layer dense 9B hybrid model (combining linear Gated DeltaNet layers and full attention in 4-bit Apple MLX quantization) paired with lossless **DFlash** (a lightweight block-diffusion draft model predicting 16 tokens ahead), a 4-branch speculative tree verifier, and GPU-resident prefix caching inside **8.7 GB** of memory.
 
 ## Performance at a Glance
@@ -126,4 +128,4 @@ curl -s http://127.0.0.1:8117/v1/messages \
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) ([the-shop/mitnc](https://github.com/the-shop/mitnc)). Model weights remain subject to their respective upstream licenses.
