@@ -19,9 +19,11 @@ All benchmarks were measured end-to-end over the live HTTP server with 100% veri
 | **16 Simultaneous Users (temperature 0.0 / 0.6)** | 1,305.6 / 1,265.5 end-to-end | **1,545.0 / 1,373.1 end-to-end (2,128.6 / 1,871.7 combined)** | **+18% / +8.5% faster; -20% latency** |
 | **32 Simultaneous Users (temperature 0.0 / 0.6)** | 1,863.4 / 1,862.1 end-to-end | **2,065.7 / 1,956.3 end-to-end (2,448.1 / 2,391.0 combined)** | **+11% / +5.1% faster; -20% latency** |
 | **64 Simultaneous Users (temperature 0.0 / 0.6)** | 2,445.5 / 2,257.8 end-to-end | **2,533.1 / 2,494.5 end-to-end (2,842.6 / 2,790.3 combined)** | **+10.5% at temp 0.6; -38% latency** |
-| **Long-Prompt Reading (4K / 8K / 16K Cold)** | 6,518.6 / — / 6,304.1 tokens/s | **6,643.1 / 6,527.3 / 6,441.8 tokens/s** | **3/3 cold 16K Needle recall pass** |
+| **Long-Prompt Reading (4K / 8K / 16K Cold)** | 6,518.6 / n/a *(not measured in prior release)* / 6,304.1 tokens/s | **6,643.1 / 6,527.3 / 6,441.8 tokens/s** | **3/3 cold 16K Needle recall pass** |
 | **Exact Repeat / Tail-Edit Latency (4K)** | 2.8 ms / ~350 ms | **0.48–1.4 ms / 35.2 ms** *(16K exact: 0.48 ms)* | **Up to 5.8x exact / 10x tail-edit** |
 | **Cold Start / Peak Memory Usage** | 1.86 s / 8.62 GB | **1.90–2.14 s / 8.72 GB (0 MB swap)** | **64 slots; zero GPU errors** |
+
+*Stock `mlx-serve` reference on the same machine: **207.6 tokens/s** single-user T=0 (`227.4` T=0.6), **283.5 tokens/s** thinking, **628.5 tokens/s** file editing, **951.3 end-to-end / 2,261.6 combined** at 64 users, and **6,085 / 5,868 / 5,150 tokens/s** cold 4K/8K/16K prompt reading (`28.1 / 39.5 / 61.6 ms` exact repeat) — making `mimo-9b-metal` **1.9x** faster single-user, **3.2x** faster editing, **2.7x** faster 64-user end-to-end, and **+25%** faster 16K cold prefill.*
 
 ## What This Engine Accomplishes
 
@@ -36,6 +38,15 @@ All benchmarks were measured end-to-end over the live HTTP server with 100% veri
 - **Single-Chunk 4K Prefill & Zero-Bubble GPU Chaining:** Expanding the prefill chunk limit to 4,224 tokens lets a full 4K prompt execute in a single command buffer (reading weights once instead of three times), while Metal 4 GPU event chaining overlaps 16K chunks with zero CPU-GPU bubbles and captures inline mid-chunk checkpoints for **35.2 ms** tail edits.
 - **4-Branch Speculative Trees & Adaptive 64-User Scheduling:** At low concurrency, a cost-aware Bayes pruner drives 4-branch speculative DFlash trees for maximum single-user speed. Above 32 simultaneous users, adaptive scheduling automatically bypasses speculative overhead to run GPU-Top-K batched decoding right up against the M5 Ultra's memory-bandwidth limit, aided by shared-memory grouped attention and single-dispatch ragged state updates.
 - **Zero-Cost Repeat Caching, Parallel Tokenization & Weight-Integrity Guards:** A parallel 4-worker tokenizer pool with two-level paragraph prefix caching and deferred post-first-token GPU restoration brings exact-repeat latency down to **0.48 ms**. Monotonic arena page-touch guards ensure every loaded 4-bit weight stays bit-for-bit intact against stock Apple MLX.
+
+## Quality & Accuracy (gBench)
+
+Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
+
+- **Golden Set Gate:** **PASS 14/14** (100% pass across deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
+- **Tier 2 Benchmark Suite (`8/8` text suites):** **46.9%** raw overall → **47.9%** nuanced adjusted overall (**+1.0 pt** after spirit-of-the-test formatting audit; non-capped average **47.6%**, with thinking-budget capping noted on `MMLU-Redux`).
+- **Standout Suites:** `SEAL-Tools` **91.7%**, `GSM8K` **80.0%**, `Multilingual MMLU` **70.0%**.
+- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
 
 ## Development Methodology
 
