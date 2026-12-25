@@ -2,7 +2,7 @@ CXX := clang++
 OBJCXX := clang++
 METAL := xcrun -sdk macosx metal
 METALLIB := xcrun -sdk macosx metallib
-CXXFLAGS := -O3 -std=c++20 -arch arm64 -I native -I src
+CXXFLAGS := -O3 -std=c++20 -arch arm64 -I native -I src -I include
 OBJCXXFLAGS := -O3 -std=c++20 -fobjc-arc -arch arm64 -I native -I src
 METALFLAGS := -std=metal4.1 -O3 -ffast-math -I metal
 LDFLAGS := -lpthread -framework Metal -framework Foundation -framework Accelerate
@@ -31,7 +31,7 @@ build/test_main.o: src/test_main.cpp src/engine.hpp src/weights.hpp src/arena.hp
 build/c_api.o: src/c_api.cpp src/engine.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
 	$(CXX) $(CXXFLAGS) -fPIC -c src/c_api.cpp -o $@
 
-build/http_server.o: src/http_server.cpp src/engine.hpp src/bpe_detok.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h | build
+build/http_server.o: src/http_server.cpp src/engine.hpp src/bpe_detok.hpp src/weights.hpp src/arena.hpp src/safetensors.hpp native/metal_bridge.h include/mm_sidecar_client.hpp | build
 	$(CXX) $(CXXFLAGS) -c src/http_server.cpp -o $@
 
 build/mimo9b-test: build/test_main.o build/metal_bridge.o

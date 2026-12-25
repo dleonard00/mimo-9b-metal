@@ -27,6 +27,7 @@ def main():
     lcp_cache: OrderedDict[str, tuple[list[int], list[int]]] = OrderedDict()  # text -> (ids, end_offsets)
     MAX_CACHE = 64
     LCP_CACHE = 16
+    MAX_CACHE_CHARS = 256_000  # Bound per-entry RAM across tokenizer workers at 262K context
 
     def _lcp_len(a: str, b: str) -> int:
         n = min(len(a), len(b))
@@ -40,6 +41,8 @@ def main():
         return lo
 
     def encode_with_offsets(text: str) -> list[int]:
+        if len(text) > MAX_CACHE_CHARS:
+            return tok.encode(text, add_special_tokens=False)
         enc = tok(text, add_special_tokens=False, return_offsets_mapping=True)
         ids = enc["input_ids"]
         offs = enc.get("offset_mapping")
@@ -69,6 +72,8 @@ def main():
         return ids
 
     def encode_cached(rendered: str) -> list[int]:
+        if len(rendered) > MAX_CACHE_CHARS:
+            return tok.encode(rendered, add_special_tokens=False)
         hit = full_cache.get(rendered)
         if hit is not None:
             full_cache.move_to_end(rendered)
@@ -190,7 +195,8 @@ def main():
 
                 # Move 37 R8: Exact raw-request LRU cache BEFORE Jinja2 apply_chat_template (saves ~4-10ms on warm 4K/16K & c32/c64 bursts!)
                 msg_key = None
-                if not tools and not kw:
+                total_chars = sum(len(m["content"]) for m in norm_msgs)
+                if not tools and not kw and total_chars <= MAX_CACHE_CHARS:
                     msg_key = (bool(enable_thinking), tuple((m["role"], m["content"]) for m in norm_msgs))
                     hit_ids = msg_cache.get(msg_key)
                 else:

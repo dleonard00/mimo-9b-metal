@@ -76,6 +76,14 @@ struct SlotMeta {
     int32_t  pending_restore_gs = -1;
     uint32_t pending_restore_pos = 0;
     uint32_t pending_restore_df_len = 0;
+    uint32_t pending_restore_fa_src_pg = 0xFFFFFFFFu;
+    uint32_t pending_restore_fa_dst_pg = 0xFFFFFFFFu;
+    uint32_t pending_restore_fa_rem = 0;
+    // Paged FA KV & Qwen-VL 3D M-RoPE per-slot state
+    int32_t  rope_pos_offset = 0;
+    bool     is_multimodal = false;
+    uint64_t last_used_tick = 0;
+    std::vector<uint32_t> fa_pages;
 };
 
 struct PrefixSnapshot {
@@ -87,11 +95,19 @@ struct PrefixSnapshot {
     uint32_t df_ctx_start = 0;
     uint64_t lru_tick = 0;
     int32_t  gpu_slot = -1;
+    std::vector<uint32_t> fa_pages; // Refcounted shared full pages + optional private tail page
+    uint32_t fa_tail_rem = 0;
     std::vector<uint8_t> mtp_k;
     std::vector<uint8_t> mtp_v;
     std::vector<uint8_t> h_last;
     std::vector<float>   last_logits;
     int32_t              first_argmax = 0;
+};
+
+struct KvPageCopy {
+    uint32_t src_pg = 0;
+    uint32_t dst_pg = 0;
+    uint32_t n_tok  = 0;
 };
 
 struct SpecStats {
@@ -109,14 +125,22 @@ public:
     static constexpr uint32_t MAX_DF_CAP_ROWS  = 2048; // 256 rows for long prefill, up to 2048 for batched short prefill
     static constexpr uint32_t ARGMAX_BLOCKS    = 256;
     static constexpr size_t   MAX_PREFIX_SNAPS = 4;
+    static constexpr uint32_t KV_PAGE_SIZE     = 256u;
+    static constexpr uint32_t KV_PAGE_SHIFT    = 8u;
+    static constexpr uint32_t KV_PAGE_MASK     = 255u;
+    static constexpr uint32_t KV_INVALID_PG    = 0xFFFFFFFFu;
 
     MMContext* ctx_ = nullptr;
     MMArgTable* at_ = nullptr;
     std::unique_ptr<MetalArena> w_arena_;
     std::unique_ptr<MetalArena> s_arena_;
-    std::unique_ptr<MetalArena> kv_arena_; // Split Lazy KV arena (32 slots virtual, 0 GiB upfront page faults!)
+    std::unique_ptr<MetalArena> kv_arena_; // Split Lazy Paged KV arena (0 GiB upfront page faults!)
     Mimo9BWeights W_;
-    uint32_t max_ctx_      = 32768;
+    uint32_t max_ctx_            = 262144;
+    uint32_t max_pages_per_slot_ = 1024;
+    uint32_t kv_pool_pages_      = 4096;   // 1,048,576 tokens = 32 GiB virtual lazy (0 GiB cold RSS!)
+    std::vector<uint32_t> kv_free_pages_;
+    std::vector<uint32_t> kv_page_ref_;
     uint32_t mtp_k_        = 3;
     uint32_t c4_mtp_k_     = 2;
     uint32_t nax_m8_min_   = 5;
@@ -175,6 +199,7 @@ public:
     SlotMeta slots_[MAX_SLOTS];
     std::vector<PrefixSnapshot> prefix_cache_;
     uint64_t prefix_lru_ = 0;
+    uint64_t slot_lru_   = 0;
     SpecStats spec_stats_;
     uint32_t max_ctx() const { return max_ctx_; }
     bool dflash_enabled() const { return use_dflash_ && W_.dflash.loaded; }
@@ -205,6 +230,7 @@ public:
     MMPipeline* p_gdn_conv_commit  = nullptr;
     MMPipeline* p_gdn_ng           = nullptr;
     MMPipeline* p_fa_prep          = nullptr;
+    MMPipeline* p_fa_prep_mrope3d  = nullptr;
     MMPipeline* p_fa_dec           = nullptr;
     MMPipeline* p_fa_pf_nax        = nullptr;
     MMPipeline* p_fa_pf_gqa32_bk128 = nullptr;
@@ -307,19 +333,17 @@ public:
     MMPipeline* p_q4_bn64_bk64_sk_m128      = nullptr;
     MMPipeline* p_draft_lm_hnax_m128        = nullptr;
 
-    // Persistent KV & GDN State
-    Slice kv_fa_k[Mimo9BConfig::NUM_FA_LAYERS];
-    Slice kv_fa_v[Mimo9BConfig::NUM_FA_LAYERS];
-    Slice kv_mtp_k, kv_mtp_v;
+    // Persistent Paged KV & GDN State
+    Slice kv_fa_k[Mimo9BConfig::NUM_FA_LAYERS]; // [kv_pool_pages_, 4, 256, 256] BF16
+    Slice kv_fa_v[Mimo9BConfig::NUM_FA_LAYERS]; // [kv_pool_pages_, 4, 256, 256] BF16
+    Slice kv_mtp_k, kv_mtp_v;                   // [kv_pool_pages_, 4, 256, 256] BF16 (only when DFlash disabled)
     Slice gdn_conv[Mimo9BConfig::NUM_GDN_LAYERS];
     Slice gdn_ssm[Mimo9BConfig::NUM_GDN_LAYERS];
     Slice slot_h_last[MAX_SLOTS];
     Slice slot_mtp_ref_h[MAX_SLOTS];
     Slice df_k_ring[Mimo9BConfig::DF_LAYERS]; // [MAX_SLOTS, 4096, 8, 128] BF16
     Slice df_v_ring[Mimo9BConfig::DF_LAYERS]; // [MAX_SLOTS, 4096, 8, 128] BF16
-    // Move 37 Wave 1: GPU-resident 4-slot Prefix Cache Pool (1-CB mm_enc_copy_buf @ 491 GB/s -> ~1ms vs 90ms CPU memcpy!)
-    Slice ps_fa_k[Mimo9BConfig::NUM_FA_LAYERS];
-    Slice ps_fa_v[Mimo9BConfig::NUM_FA_LAYERS];
+    // Move 37 Wave 1: GPU-resident 4-slot Prefix Cache Pool (FA pages shared zero-copy via refcounted kv_fa_k/v!)
     Slice ps_gdn_conv[Mimo9BConfig::NUM_GDN_LAYERS];
     Slice ps_gdn_ssm[Mimo9BConfig::NUM_GDN_LAYERS];
     Slice ps_df_k[Mimo9BConfig::DF_LAYERS];
@@ -334,6 +358,7 @@ public:
 
     // Scratch buffers
     Slice sc_tok_ids, sc_slot_ids, sc_pos_ids;
+    Slice sc_fa_page_table, sc_slot_rope_off, sc_pos_ids_3d;
     Slice sc_h, sc_norm;
     Slice sc_qkvzba, sc_gdn_q, sc_gdn_k, sc_gdn_v, sc_gdn_gb, sc_gdn_y;
     Slice sc_attn_out, sc_fa_q, sc_fa_gate;
@@ -369,7 +394,7 @@ public:
         dp(p_gemm_mlx4_m8); dp(p_gemm_mlx4_m16); dp(p_gemm_mlx4_m32); dp(p_gemm_mlx4_m128); dp(p_gemm_mlx4_m128n128); dp(p_gemv_mlx4_g64_mb);
         dp(p_mlp_gu_b1); dp(p_silu_rows);
         dp(p_gdn_conv); dp(p_gdn_conv_pf); dp(p_gdn_gb); dp(p_gdn_rec); dp(p_gdn_rec_4dv); dp(p_gdn_wy_s1); dp(p_gdn_wy_s2); dp(p_gdn_wy_s2_dv16); dp(p_gdn_save_x); dp(p_gdn_conv_commit); dp(p_gdn_ng);
-        dp(p_fa_prep); dp(p_fa_dec); dp(p_fa_pf_nax); dp(p_fa_pf_gqa32_bk128); dp(p_fa_pf_gqa32_bk128_16k); dp(p_fa_dec_grouped); dp(p_fa_dec_grouped_h16); dp(p_fa_pf_sk_nax); dp(p_fa_pf_sk_red);
+        dp(p_fa_prep); dp(p_fa_prep_mrope3d); dp(p_fa_dec); dp(p_fa_pf_nax); dp(p_fa_pf_gqa32_bk128); dp(p_fa_pf_gqa32_bk128_16k); dp(p_fa_dec_grouped); dp(p_fa_dec_grouped_h16); dp(p_fa_pf_sk_nax); dp(p_fa_pf_sk_red);
         dp(p_mtp_norm_cat); dp(p_q8_mb); dp(p_q8_nax_m8); dp(p_q8_nax_m16); dp(p_q8_nax_m32);
         dp(p_argmax_s1); dp(p_argmax_s2);
         dp(p_topk_s1); dp(p_topk_s2);
@@ -402,9 +427,20 @@ public:
     }
 
     bool init(const std::string& model_dir, const std::string& shader_path,
-              const std::string& dflash_dir = "", uint32_t max_ctx = 32768) {
+              const std::string& dflash_dir = "", uint32_t max_ctx = 262144) {
         mm_set_qos_interactive();
-        max_ctx_ = max_ctx;
+        max_ctx_ = std::max<uint32_t>(1024u, max_ctx);
+        max_pages_per_slot_ = (max_ctx_ + KV_PAGE_SIZE - 1u) / KV_PAGE_SIZE;
+        uint32_t pool_tokens = 1048576u; // 1M tokens = 4096 pages = 32 GiB virtual lazy (0 GiB cold RSS!)
+        if (const char* pt = std::getenv("MIMO9B_KV_POOL_TOKENS")) {
+            long long v = std::atoll(pt);
+            if (v > 0) pool_tokens = (uint32_t)std::min<long long>(v, 4194304ll);
+        }
+        uint32_t min_pages = std::max<uint32_t>(2u * max_pages_per_slot_, 512u);
+        kv_pool_pages_ = std::max<uint32_t>(min_pages, (pool_tokens + KV_PAGE_SIZE - 1u) / KV_PAGE_SIZE);
+        kv_page_ref_.assign(kv_pool_pages_, 0u);
+        kv_free_pages_.resize(kv_pool_pages_);
+        for (uint32_t i = 0; i < kv_pool_pages_; ++i) kv_free_pages_[i] = kv_pool_pages_ - 1u - i;
         if (const char* env_k = std::getenv("MIMO9B_MTP_K")) {
             int k = std::atoi(env_k);
             if (k <= 0) { use_mtp_ = false; mtp_k_ = 0; }
@@ -479,6 +515,7 @@ public:
             {&p_gdn_conv_commit, "gdn_conv_commit_prefix"},
             {&p_gdn_ng, "gdn_norm_gate"},
             {&p_fa_prep, "fa_qkv_norm_rope_kv_write"},
+            {&p_fa_prep_mrope3d, "fa_qkv_norm_mrope3d_kv_write"},
             {&p_fa_dec, "fa_gqa_decode_sdpa_gate"},
             {&p_fa_pf_nax, "fa_gqa_prefill_nax_gate"},
             {&p_fa_pf_gqa32_bk128, "fa_gqa_prefill_nax_gqa32_bk128_2b"},
@@ -601,15 +638,13 @@ public:
         if (const char* eg = std::getenv("MIMO9B_EAGER_GDN_SLOTS")) eager_gdn_slots = std::min<uint32_t>(MAX_SLOTS, (uint32_t)std::max(0, std::atoi(eg)));
         auto alloc_and_touch_runtime = [&]() {
             bool alloc_mtp_kv = (!use_dflash_ || !expect_dflash);
-            size_t kv_layer_bytes = (size_t)MAX_SLOTS * Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-            size_t ps_kv_bytes    = (size_t)MAX_PREFIX_SNAPS * Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t kv_layer_bytes = (size_t)kv_pool_pages_ * Mimo9BConfig::FA_KV_HEADS * KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
             size_t gdn_state_est  = 24ull * (2 * MAX_SLOTS + MAX_PREFIX_SNAPS) * 32 * 128 * 128 * 4ull
                                   + 24ull * (2 * MAX_SLOTS + MAX_PREFIX_SNAPS) * 3ull * Mimo9BConfig::GDN_CONV_DIM * 2ull;
             size_t df_ring_est    = expect_dflash
                                   ? ((size_t)(MAX_SLOTS + MAX_PREFIX_SNAPS) * 6ull * 2ull * Mimo9BConfig::DF_RING * Mimo9BConfig::DF_KV_HEADS * Mimo9BConfig::DF_HEAD_DIM * 2ull)
                                   : 0ull;
             size_t kv_est = kv_layer_bytes * (Mimo9BConfig::NUM_FA_LAYERS + (alloc_mtp_kv ? 1 : 0)) * 2ull
-                          + ps_kv_bytes * Mimo9BConfig::NUM_FA_LAYERS * 2ull
                           + gdn_state_est + df_ring_est + (128ull << 20);
             size_t state_est = 1536ull * 1024 * 1024;
             kv_arena_ = std::make_unique<MetalArena>(ctx_, MetalArena::SLAB_SIZE, kv_est);
@@ -618,8 +653,6 @@ public:
             for (uint32_t i = 0; i < Mimo9BConfig::NUM_FA_LAYERS; ++i) {
                 kv_fa_k[i] = kv_arena_->alloc(kv_layer_bytes);
                 kv_fa_v[i] = kv_arena_->alloc(kv_layer_bytes);
-                ps_fa_k[i] = kv_arena_->alloc(ps_kv_bytes);
-                ps_fa_v[i] = kv_arena_->alloc(ps_kv_bytes);
             }
             if (alloc_mtp_kv) {
                 kv_mtp_k = kv_arena_->alloc(kv_layer_bytes);
@@ -650,6 +683,9 @@ public:
             sc_tok_ids    = s_arena_->alloc(2ull * MAX_CHUNK * 4ull);
             sc_slot_ids   = s_arena_->alloc(2ull * MAX_CHUNK * 4ull);
             sc_pos_ids    = s_arena_->alloc(2ull * MAX_CHUNK * 4ull);
+            sc_fa_page_table = s_arena_->alloc((size_t)MAX_SLOTS * max_pages_per_slot_ * 4ull);
+            sc_slot_rope_off = s_arena_->alloc((size_t)MAX_SLOTS * 4ull);
+            sc_pos_ids_3d    = s_arena_->alloc(3ull * MAX_CHUNK * 4ull);
             sc_h          = s_arena_->alloc(MAX_CHUNK * Mimo9BConfig::H * 2ull);
             sc_norm       = s_arena_->alloc(MAX_CHUNK * Mimo9BConfig::H * 2ull);
             sc_qkvzba     = s_arena_->alloc(MAX_CHUNK * Mimo9BConfig::GDN_IN_ALL_DIM * 2ull);
@@ -732,6 +768,8 @@ public:
             sc_splitk_part = s_arena_->alloc(8ull * 64ull * (Mimo9BConfig::INTER * 2ull) * 4ull);
             // Commit kv_arena_ lazily + GPU first-touch ONLY hot s_arena_ (NEVER re-touch w_arena_!)
             s_arena_->commit_and_first_touch(is_ultra ? p_first_touch : nullptr);
+            std::memset(sc_fa_page_table.cpu_ptr, 0, (size_t)MAX_SLOTS * max_pages_per_slot_ * 4ull);
+            std::memset(sc_slot_rope_off.cpu_ptr, 0, (size_t)MAX_SLOTS * 4ull);
             if (is_ultra && eager_gdn_slots > 0u) {
                 // Elastic Dual-Pool UltraFusion Eager GDN: GPU-stripe ONLY hot slots [0..eager_gdn_slots-1] + pong!
                 struct FTParams { uint64_t num_u64; uint32_t start_page, num_pages, num_tgs, _pad; };
@@ -764,12 +802,13 @@ public:
         bool w_ok = W_.load(model_dir, *w_arena_, dflash_dir, is_ultra ? p_first_touch : nullptr, alloc_and_touch_runtime);
         for (auto& th : p_threads) th.join();
         if (!w_ok) return false;
-        if (!p_first_touch || !p_embed_bf16 || !p_mlp_gu_b1 || !p_gemm_mlx4_m16 || !p_draft_arg2_batch || !p_topk_s1 || !p_topk_s2) return false;
+        if (!p_first_touch || !p_embed_bf16 || !p_fa_prep_mrope3d || !p_mlp_gu_b1 || !p_gemm_mlx4_m16 || !p_draft_arg2_batch || !p_topk_s1 || !p_topk_s2) return false;
         if (!W_.dflash.loaded) use_dflash_ = false;
         if (!W_.mtp.present) use_mtp_ = false;
         mm_residency_commit(ctx_);
-        printf("[engine] Initialized MiMo-V2.6-9B Metal 4.1 + NAX (max_ctx=%u, slots=%u, spec=%s, bs=%u/%u, state=%.2f GiB + lazy_kv=%.2f GiB, eager_gdn=%u)\n",
-               max_ctx_, MAX_SLOTS, (use_dflash_ && W_.dflash.loaded) ? "DFlash-B16" : (use_mtp_ ? "MTP" : "AR"),
+        printf("[engine] Initialized MiMo-V2.6-9B Metal 4.1 + NAX (max_ctx=%u, slots=%u, kv_pool=%u pages/%u toks, spec=%s, bs=%u/%u, state=%.2f GiB + lazy_kv=%.2f GiB, eager_gdn=%u)\n",
+               max_ctx_, MAX_SLOTS, kv_pool_pages_, kv_pool_pages_ * KV_PAGE_SIZE,
+               (use_dflash_ && W_.dflash.loaded) ? "DFlash-B16" : (use_mtp_ ? "MTP" : "AR"),
                df_c1_bs_, df_c4_bs_,
                s_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
                kv_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0), eager_gdn_slots);
@@ -1380,21 +1419,23 @@ public:
                       uint64_t norm_addr, uint64_t h_addr, uint32_t B,
                       bool is_prefill, uint32_t start_pos, uint32_t slot,
                       uint64_t pos_ids_override = 0, uint64_t slot_ids_override = 0, bool use_half = false,
-                      uint32_t tree_base_pos = 0u, const uint32_t* tree_mask_p = nullptr) {
+                      uint32_t tree_base_pos = 0u, const uint32_t* tree_mask_p = nullptr,
+                      uint64_t pos_3d_addr = 0ull, bool has_rope_offset = false) {
         enc_linear(fa.qkv_proj, norm_addr, 0, sc_qkvzba.gpu_addr, B, 1u, true, use_half);
 
-        uint32_t slot_stride = Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM;
         bool use_splitkv = (is_prefill && B >= 2u && B <= 128u && (start_pos + B) >= 2048u);
         bool use_gqa32   = (is_prefill && !use_splitkv && B >= 64u && p_fa_pf_gqa32_bk128 != nullptr);
         {
             struct {
-                uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_ctx, q_head_major, slot_stride;
+                uint32_t B, q_heads, kv_heads, head_dim, qkv_dim, max_pages, q_head_major, has_rope_offset;
                 float rope_theta, eps;
                 uint32_t tree_base_pos;
             } fp{B, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, Mimo9BConfig::FA_HEAD_DIM,
-                 Mimo9BConfig::FA_QKV_DIM, max_ctx_, use_gqa32 ? 2u : (is_prefill ? 1u : 0u), slot_stride,
+                 Mimo9BConfig::FA_QKV_DIM, max_pages_per_slot_, use_gqa32 ? 2u : (is_prefill ? 1u : 0u),
+                 has_rope_offset ? 1u : 0u,
                  Mimo9BConfig::ROPE_THETA, Mimo9BConfig::RMS_EPS, tree_base_pos};
-            mm_enc_set_pipeline(ctx_, p_fa_prep);
+            bool use_mrope3d = (pos_3d_addr != 0ull);
+            mm_enc_set_pipeline(ctx_, use_mrope3d ? p_fa_prep_mrope3d : p_fa_prep);
             mm_argtable_set_addr(at_, 0, sc_qkvzba.gpu_addr);
             mm_argtable_set_addr(at_, 1, fa.q_norm.gpu_addr);
             mm_argtable_set_addr(at_, 2, fa.k_norm.gpu_addr);
@@ -1405,6 +1446,8 @@ public:
             mm_argtable_set_addr(at_, 7, k_cache.gpu_addr);
             mm_argtable_set_addr(at_, 8, v_cache.gpu_addr);
             mm_argtable_set_addr(at_, 9, mm_push_constants(ctx_, &fp, sizeof(fp)));
+            mm_argtable_set_addr(at_, 10, sc_fa_page_table.gpu_addr);
+            mm_argtable_set_addr(at_, 11, use_mrope3d ? pos_3d_addr : sc_slot_rope_off.gpu_addr);
             mm_enc_set_argtable(ctx_, at_);
             mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS + Mimo9BConfig::FA_KV_HEADS, B, 1, 256, 1, 1);
             mm_enc_barrier(ctx_);
@@ -1412,12 +1455,12 @@ public:
 
         {
             struct {
-                uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride;
+                uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, _pad0;
                 float scale;
                 uint32_t tree_base_pos;
                 uint32_t tree_mask_p[8];
             } ap{B, start_pos, slot, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS,
-                 max_ctx_, slot_stride, 0.0625f, tree_base_pos, {0,0,0,0,0,0,0,0}};
+                 max_pages_per_slot_, 0u, 0.0625f, tree_base_pos, {0,0,0,0,0,0,0,0}};
             if (tree_mask_p) std::memcpy(ap.tree_mask_p, tree_mask_p, 8u * sizeof(uint32_t));
             if (is_prefill) {
                 uint32_t kv_end = start_pos + B;
@@ -1435,6 +1478,7 @@ public:
                     mm_argtable_set_addr(at_, 3, part_o);
                     mm_argtable_set_addr(at_, 4, part_ml);
                     mm_argtable_set_addr(at_, 5, apa);
+                    mm_argtable_set_addr(at_, 6, sc_fa_page_table.gpu_addr);
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS, (B + 31u) >> 5, NK, 128, 1, 1);
                     mm_enc_barrier(ctx_);
@@ -1456,6 +1500,7 @@ public:
                     mm_argtable_set_addr(at_, 3, v_cache.gpu_addr);
                     mm_argtable_set_addr(at_, 4, sc_attn_out.gpu_addr);
                     mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                    mm_argtable_set_addr(at_, 6, sc_fa_page_table.gpu_addr);
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_KV_HEADS, (B + 7u) >> 3, 1, 128, 1, 1);
                 } else {
@@ -1466,6 +1511,7 @@ public:
                     mm_argtable_set_addr(at_, 3, v_cache.gpu_addr);
                     mm_argtable_set_addr(at_, 4, sc_attn_out.gpu_addr);
                     mm_argtable_set_addr(at_, 5, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                    mm_argtable_set_addr(at_, 6, sc_fa_page_table.gpu_addr);
                     mm_enc_set_argtable(ctx_, at_);
                     mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_Q_HEADS, (B + 31u) >> 5, 1, 128, 1, 1);
                 }
@@ -1483,6 +1529,7 @@ public:
                 mm_argtable_set_addr(at_, 5, pos_ids_override ? pos_ids_override : sc_pos_ids.gpu_addr);
                 mm_argtable_set_addr(at_, 6, sc_attn_out.gpu_addr);
                 mm_argtable_set_addr(at_, 7, mm_push_constants(ctx_, &ap, sizeof(ap)));
+                mm_argtable_set_addr(at_, 8, sc_fa_page_table.gpu_addr);
                 mm_enc_set_argtable(ctx_, at_);
                 if (use_grouped_dec) {
                     mm_enc_dispatch_tg(ctx_, Mimo9BConfig::FA_KV_HEADS, B, 1, 128, 1, 1);
@@ -1505,12 +1552,13 @@ public:
         uint32_t tree_fork_pack = 0u, uint32_t tree_start_pack = 0u,
         uint32_t gpu_topk_K = 0u, bool zero_init_gdn = false,
         uint32_t gdn_chk_r = 0u, int32_t gdn_chk_gs = -1,
-        uint32_t df_cap_off = 0u, uint32_t tok_buf_off = 0u
+        uint32_t df_cap_off = 0u, uint32_t tok_buf_off = 0u,
+        bool skip_embed = false, uint64_t pos_3d_addr = 0ull, bool has_rope_offset = false
     ) {
         uint64_t tok_addr  = sc_tok_ids.gpu_addr  + (uint64_t)tok_buf_off * 4ull;
         uint64_t slot_addr = sc_slot_ids.gpu_addr + (uint64_t)tok_buf_off * 4ull;
         uint64_t pos_addr  = sc_pos_ids.gpu_addr  + (uint64_t)tok_buf_off * 4ull;
-        enc_embed(tok_addr, sc_h.gpu_addr, B);
+        if (!skip_embed) enc_embed(tok_addr, sc_h.gpu_addr, B);
         bool use_half = (use_hnax_ && B >= 2u && B <= 128u);
         bool has_tree = ((tree_fork_pack >> 24) > 0u && (tree_fork_pack >> 24) <= 3u);
 
@@ -1684,7 +1732,7 @@ public:
                 enc_linear(gw.out_proj, sc_attn_out.gpu_addr, sc_h.gpu_addr, sc_h.gpu_addr, B, 3u, true, use_half);
             } else {
                 uint32_t fi = Mimo9BConfig::fa_idx(l);
-                enc_fa_layer(lw.fa, kv_fa_k[fi], kv_fa_v[fi], sc_norm.gpu_addr, sc_h.gpu_addr, B, is_prefill, start_pos, slot, pos_addr, slot_addr, use_half, tree_base_pos, tree_mask_p);
+                enc_fa_layer(lw.fa, kv_fa_k[fi], kv_fa_v[fi], sc_norm.gpu_addr, sc_h.gpu_addr, B, is_prefill, start_pos, slot, pos_addr, slot_addr, use_half, tree_base_pos, tree_mask_p, pos_3d_addr, has_rope_offset);
             }
 
             enc_rmsnorm(sc_h.gpu_addr, lw.ffn_norm.gpu_addr, sc_norm.gpu_addr, B, use_half);
@@ -1737,29 +1785,48 @@ public:
 
     void enc_fa_tree_copy(uint32_t slot, uint32_t src_pos, uint32_t dst_pos, uint32_t cnt) {
         if (cnt == 0u || src_pos == dst_pos) return;
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t row_b = (size_t)Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t copy_b = (size_t)cnt * row_b;
+        const auto& spg = slots_[slot].fa_pages;
+        size_t page_b = (size_t)Mimo9BConfig::FA_KV_HEADS * KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        size_t head_b = (size_t)KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        size_t row_b  = (size_t)Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        size_t tot_b  = (size_t)cnt * row_b;
         size_t stg_off = 0;
         for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
             for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                size_t sb = slot * slot_stride_b + h * head_stride_b + (size_t)src_pos * row_b;
-                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + sb, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, copy_b);
-                stg_off += copy_b;
-                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + sb, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, copy_b);
-                stg_off += copy_b;
+                size_t stg_k = stg_off;
+                size_t stg_v = stg_off + tot_b;
+                stg_off += 2ull * tot_b;
+                for (uint32_t done = 0; done < cnt; ) {
+                    uint32_t p = src_pos + done;
+                    uint32_t pg = spg[p >> KV_PAGE_SHIFT];
+                    uint32_t lo = p & KV_PAGE_MASK;
+                    uint32_t run = std::min<uint32_t>(cnt - done, KV_PAGE_SIZE - lo);
+                    size_t copy_b = (size_t)run * row_b;
+                    size_t sb = (size_t)pg * page_b + (size_t)h * head_b + (size_t)lo * row_b;
+                    mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + sb, sc_qkvzba.buf, sc_qkvzba.offset + stg_k + (size_t)done * row_b, copy_b);
+                    mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + sb, sc_qkvzba.buf, sc_qkvzba.offset + stg_v + (size_t)done * row_b, copy_b);
+                    done += run;
+                }
             }
         }
         mm_enc_barrier(ctx_);
         stg_off = 0;
         for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
             for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                size_t db = slot * slot_stride_b + h * head_stride_b + (size_t)dst_pos * row_b;
-                mm_enc_copy_buf(ctx_, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, kv_fa_k[fi].buf, kv_fa_k[fi].offset + db, copy_b);
-                stg_off += copy_b;
-                mm_enc_copy_buf(ctx_, sc_qkvzba.buf, sc_qkvzba.offset + stg_off, kv_fa_v[fi].buf, kv_fa_v[fi].offset + db, copy_b);
-                stg_off += copy_b;
+                size_t stg_k = stg_off;
+                size_t stg_v = stg_off + tot_b;
+                stg_off += 2ull * tot_b;
+                for (uint32_t done = 0; done < cnt; ) {
+                    uint32_t p = dst_pos + done;
+                    uint32_t pg = spg[p >> KV_PAGE_SHIFT];
+                    uint32_t lo = p & KV_PAGE_MASK;
+                    uint32_t run = std::min<uint32_t>(cnt - done, KV_PAGE_SIZE - lo);
+                    size_t copy_b = (size_t)run * row_b;
+                    size_t db = (size_t)pg * page_b + (size_t)h * head_b + (size_t)lo * row_b;
+                    mm_enc_copy_buf(ctx_, sc_qkvzba.buf, sc_qkvzba.offset + stg_k + (size_t)done * row_b, kv_fa_k[fi].buf, kv_fa_k[fi].offset + db, copy_b);
+                    mm_enc_copy_buf(ctx_, sc_qkvzba.buf, sc_qkvzba.offset + stg_v + (size_t)done * row_b, kv_fa_v[fi].buf, kv_fa_v[fi].offset + db, copy_b);
+                    done += run;
+                }
             }
         }
         mm_enc_barrier(ctx_);
@@ -1940,7 +2007,7 @@ public:
         for (uint32_t i = 0; i < B_streams; ++i) {
             int32_t s = slot_list[i];
             uint32_t cwin = std::min<uint32_t>((starts[i] > slots_[s].df_ctx_start) ? (starts[i] - slots_[s].df_ctx_start) : 0u, Mimo9BConfig::DF_RING);
-            uint32_t packed_ctx = (starts[i] & 0x3FFFFu) | (cwin << 18);
+            uint32_t packed_ctx = (starts[i] & 0x7FFFFu) | (cwin << 19);
             for (uint32_t k = 0; k < BS; ++k) {
                 uint32_t row = i * BS + k;
                 dtok[row] = (k == 0u) ? anchors[i] : (int32_t)Mimo9BConfig::DF_MASK_TOKEN;
@@ -1953,11 +2020,19 @@ public:
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
         // Fold any deferred exact-repeat restores, FA tree copies, 3D ragged GDN commits & batched DFlash ingests!
+        std::vector<uint32_t> release_after_cb;
         bool any_restore = false;
         for (uint32_t i = 0; i < B_streams; ++i) {
             uint32_t s = (uint32_t)slot_list[i];
             if (slots_[s].pending_restore_gs >= 0) {
-                enc_restore_prefix_from_snap(s, slots_[s].pending_restore_gs, slots_[s].pending_restore_pos, slots_[s].pending_restore_df_len);
+                enc_restore_prefix_from_snap(s, slots_[s].pending_restore_gs, slots_[s].pending_restore_pos, slots_[s].pending_restore_df_len,
+                                             slots_[s].pending_restore_fa_src_pg, slots_[s].pending_restore_fa_dst_pg, slots_[s].pending_restore_fa_rem);
+                if (slots_[s].pending_restore_fa_src_pg != KV_INVALID_PG) {
+                    release_after_cb.push_back(slots_[s].pending_restore_fa_src_pg);
+                    slots_[s].pending_restore_fa_src_pg = KV_INVALID_PG;
+                    slots_[s].pending_restore_fa_dst_pg = KV_INVALID_PG;
+                    slots_[s].pending_restore_fa_rem = 0u;
+                }
                 slots_[s].pending_restore_gs = -1;
                 any_restore = true;
             }
@@ -2041,9 +2116,6 @@ public:
         struct { uint32_t B_tot, BS, q_heads, kv_heads, ring_size; float scale; } sdp{
             B_tot, BS | (df_half ? 0x10000u : 0u), Mimo9BConfig::DF_Q_HEADS, Mimo9BConfig::DF_KV_HEADS, Mimo9BConfig::DF_RING, 0.0883883476f};
         uint64_t sdpa = mm_push_constants(ctx_, &sdp, sizeof(sdp));
-
-        struct { uint32_t M, I; } srp{B_tot, Mimo9BConfig::DF_INTER};
-        uint64_t srpa = mm_push_constants(ctx_, &srp, sizeof(srp));
 
         for (uint32_t l = 0; l < Mimo9BConfig::DF_LAYERS; ++l) {
             const auto& dl = DF.layers[l];
@@ -2195,6 +2267,7 @@ public:
         }
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
+        for (uint32_t pg : release_after_cb) kv_release_one(pg);
 
         if (pruned) {
             int32_t* ids = (int32_t*)sc_df_topk_id.cpu_ptr;
@@ -2506,6 +2579,166 @@ public:
         return 0u;
     }
 
+    // ---- Paged FA KV Pool & Copy-on-Write Manager ----
+    uint32_t kv_total_pages() const { return kv_pool_pages_; }
+    uint32_t kv_free_page_count() const { return (uint32_t)kv_free_pages_.size(); }
+
+    void kv_set_slot_pt(uint32_t slot, uint32_t pi, uint32_t pg) {
+        if (slot < MAX_SLOTS && pi < max_pages_per_slot_) {
+            ((uint32_t*)sc_fa_page_table.cpu_ptr)[(size_t)slot * max_pages_per_slot_ + pi] = pg;
+        }
+    }
+
+    void kv_release_one(uint32_t pg) {
+        if (pg < kv_pool_pages_ && kv_page_ref_[pg] > 0u) {
+            if (--kv_page_ref_[pg] == 0u) kv_free_pages_.push_back(pg);
+        }
+    }
+
+    void kv_release_pages(std::vector<uint32_t>& pages) {
+        for (uint32_t pg : pages) kv_release_one(pg);
+        pages.clear();
+    }
+
+    void kv_finish_cow_copies(std::vector<KvPageCopy>& copies) {
+        for (const auto& c : copies) kv_release_one(c.src_pg);
+        copies.clear();
+    }
+
+    void enc_copy_kv_page_prefix(uint32_t src_pg, uint32_t dst_pg, uint32_t n_tok) {
+        if (n_tok == 0u || src_pg == dst_pg || src_pg >= kv_pool_pages_ || dst_pg >= kv_pool_pages_) return;
+        uint32_t cnt = std::min<uint32_t>(n_tok, KV_PAGE_SIZE);
+        size_t page_b = (size_t)Mimo9BConfig::FA_KV_HEADS * KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        size_t head_b = (size_t)KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        size_t copy_b = (size_t)cnt * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
+            for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
+                size_t sb = (size_t)src_pg * page_b + (size_t)h * head_b;
+                size_t db = (size_t)dst_pg * page_b + (size_t)h * head_b;
+                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + sb,
+                                kv_fa_k[fi].buf, kv_fa_k[fi].offset + db, copy_b);
+                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + sb,
+                                kv_fa_v[fi].buf, kv_fa_v[fi].offset + db, copy_b);
+            }
+        }
+        if (kv_mtp_k.buf != nullptr) {
+            for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
+                size_t sb = (size_t)src_pg * page_b + (size_t)h * head_b;
+                size_t db = (size_t)dst_pg * page_b + (size_t)h * head_b;
+                mm_enc_copy_buf(ctx_, kv_mtp_k.buf, kv_mtp_k.offset + sb,
+                                kv_mtp_k.buf, kv_mtp_k.offset + db, copy_b);
+                mm_enc_copy_buf(ctx_, kv_mtp_v.buf, kv_mtp_v.offset + sb,
+                                kv_mtp_v.buf, kv_mtp_v.offset + db, copy_b);
+            }
+        }
+    }
+
+    bool kv_evict_lru_prefix(int32_t protect_gs = -1) {
+        int vic_i = -1;
+        uint64_t best_lru = UINT64_MAX;
+        for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+            if (prefix_cache_[i].gpu_slot == protect_gs) continue;
+            if (prefix_cache_[i].lru_tick < best_lru) {
+                best_lru = prefix_cache_[i].lru_tick;
+                vic_i = (int)i;
+            }
+        }
+        if (vic_i < 0) return false;
+        int32_t gs = prefix_cache_[vic_i].gpu_slot;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if (slots_[s].pending_restore_gs == gs) flush_slot_pending(s);
+        }
+        kv_release_pages(prefix_cache_[vic_i].fa_pages);
+        prefix_cache_.erase(prefix_cache_.begin() + vic_i);
+        return true;
+    }
+
+    void kv_clear_prefix_cache() {
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if (slots_[s].pending_restore_gs >= 0) flush_slot_pending(s);
+        }
+        for (auto& sn : prefix_cache_) kv_release_pages(sn.fa_pages);
+        prefix_cache_.clear();
+    }
+
+    bool kv_evict_inactive_slot(int32_t protect_slot = -1) {
+        int vic_s = -1;
+        uint64_t best_lru = UINT64_MAX;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if ((int32_t)s == protect_slot || slots_[s].active || slots_[s].fa_pages.empty()) continue;
+            if (slots_[s].last_used_tick < best_lru) {
+                best_lru = slots_[s].last_used_tick;
+                vic_s = (int)s;
+            }
+        }
+        if (vic_s < 0) return false;
+        slot_reset((uint32_t)vic_s, false);
+        return true;
+    }
+
+    uint32_t kv_alloc_page(int32_t protect_gs = -1, int32_t protect_slot = -1) {
+        while (kv_free_pages_.empty()) {
+            if (kv_evict_lru_prefix(protect_gs)) continue;
+            if (kv_evict_inactive_slot(protect_slot)) continue;
+            return KV_INVALID_PG;
+        }
+        uint32_t pg = kv_free_pages_.back();
+        kv_free_pages_.pop_back();
+        kv_page_ref_[pg] = 1u;
+        return pg;
+    }
+
+    uint32_t available_kv_pages() const {
+        std::vector<uint8_t> pinned(kv_pool_pages_, 0u);
+        uint32_t active_unique = 0u;
+        for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
+            if (!slots_[s].active) continue;
+            for (uint32_t pg : slots_[s].fa_pages) {
+                if (pg < kv_pool_pages_ && !pinned[pg]) { pinned[pg] = 1u; ++active_unique; }
+            }
+            uint32_t pr = slots_[s].pending_restore_fa_src_pg;
+            if (pr < kv_pool_pages_ && !pinned[pr]) { pinned[pr] = 1u; ++active_unique; }
+        }
+        return (active_unique < kv_pool_pages_) ? (kv_pool_pages_ - active_unique) : 0u;
+    }
+
+    bool kv_ensure_writable(uint32_t slot, uint32_t start_pos, uint32_t end_pos,
+                            std::vector<KvPageCopy>& cow_copies,
+                            int32_t protect_gs = -1, int32_t protect_slot = -1) {
+        if (end_pos == 0u || end_pos <= start_pos) return true;
+        if (slot >= MAX_SLOTS || end_pos > max_ctx_) return false;
+        uint32_t p_first = start_pos >> KV_PAGE_SHIFT;
+        uint32_t p_last  = (end_pos - 1u) >> KV_PAGE_SHIFT;
+        auto& spg = slots_[slot].fa_pages;
+        if (spg.size() <= p_last) {
+            size_t old_sz = spg.size();
+            spg.resize(p_last + 1u, KV_INVALID_PG);
+            for (size_t pi = old_sz; pi <= p_last; ++pi) kv_set_slot_pt(slot, (uint32_t)pi, KV_INVALID_PG);
+        }
+        for (uint32_t pi = p_first; pi <= p_last; ++pi) {
+            uint32_t cur = spg[pi];
+            if (cur == KV_INVALID_PG) {
+                uint32_t np = kv_alloc_page(protect_gs, protect_slot);
+                if (np == KV_INVALID_PG) return false;
+                spg[pi] = np;
+                kv_set_slot_pt(slot, pi, np);
+            } else if (kv_page_ref_[cur] > 1u) {
+                uint32_t np = kv_alloc_page(protect_gs, protect_slot);
+                if (np == KV_INVALID_PG) return false;
+                uint32_t rem = (pi == p_first) ? (start_pos & KV_PAGE_MASK) : 0u;
+                if (rem > 0u) {
+                    // Keep ref on `cur` until GPU copy completes (released by kv_finish_cow_copies!)
+                    cow_copies.push_back({cur, np, rem});
+                } else {
+                    kv_release_one(cur);
+                }
+                spg[pi] = np;
+                kv_set_slot_pt(slot, pi, np);
+            }
+        }
+        return true;
+    }
+
     // ---- Slot & 3-Way Exact Prefix Cache ----
     void flush_slot_pending(uint32_t slot) {
         auto& sm = slots_[slot];
@@ -2519,11 +2752,17 @@ public:
             }
             std::memcpy(sc_mtp_ref_h.cpu_ptr, slot_mtp_ref_h[slot].cpu_ptr, (size_t)sm.pending_mtp_cnt * Mimo9BConfig::H * 2ull);
         }
+        uint32_t rel_src_pg = KV_INVALID_PG;
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
         if (sm.pending_restore_gs >= 0) {
-            enc_restore_prefix_from_snap(slot, sm.pending_restore_gs, sm.pending_restore_pos, sm.pending_restore_df_len);
+            enc_restore_prefix_from_snap(slot, sm.pending_restore_gs, sm.pending_restore_pos, sm.pending_restore_df_len,
+                                         sm.pending_restore_fa_src_pg, sm.pending_restore_fa_dst_pg, sm.pending_restore_fa_rem);
             mm_enc_barrier(ctx_);
+            rel_src_pg = sm.pending_restore_fa_src_pg;
+            sm.pending_restore_fa_src_pg = KV_INVALID_PG;
+            sm.pending_restore_fa_dst_pg = KV_INVALID_PG;
+            sm.pending_restore_fa_rem = 0u;
             sm.pending_restore_gs = -1;
         }
         if (sm.pending_fa_copy_cnt > 0) {
@@ -2594,9 +2833,17 @@ public:
         }
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
+        if (rel_src_pg != KV_INVALID_PG) kv_release_one(rel_src_pg);
     }
 
     void slot_reset(uint32_t slot, bool zero_gdn = true) {
+        if (slots_[slot].pending_restore_fa_src_pg != KV_INVALID_PG) {
+            kv_release_one(slots_[slot].pending_restore_fa_src_pg);
+            slots_[slot].pending_restore_fa_src_pg = KV_INVALID_PG;
+            slots_[slot].pending_restore_fa_dst_pg = KV_INVALID_PG;
+            slots_[slot].pending_restore_fa_rem = 0u;
+        }
+        kv_release_pages(slots_[slot].fa_pages);
         slots_[slot].pos = 0;
         slots_[slot].mtp_pos = 0;
         slots_[slot].gdn_buf = 0;
@@ -2609,6 +2856,9 @@ public:
         slots_[slot].pending_mtp_cnt = 0;
         slots_[slot].active = false;
         slots_[slot].mtp_primed = false;
+        slots_[slot].rope_pos_offset = 0;
+        slots_[slot].is_multimodal = false;
+        ((int32_t*)sc_slot_rope_off.cpu_ptr)[slot] = 0;
         slots_[slot].prompt_tokens.clear();
         slots_[slot].history.clear();
         slots_[slot].ngram_cooldown = 0;
@@ -2630,43 +2880,33 @@ public:
         if (slot < MAX_SLOTS) {
             flush_slot_pending(slot);
             slots_[slot].active = false;
+            slots_[slot].last_used_tick = ++slot_lru_;
+            if (slots_[slot].is_multimodal) {
+                // Immediately return multimodal KV pages to the pool (never eligible for text live-slot reuse)
+                kv_release_pages(slots_[slot].fa_pages);
+                slots_[slot].pos = 0;
+                slots_[slot].rope_pos_offset = 0;
+                slots_[slot].is_multimodal = false;
+                ((int32_t*)sc_slot_rope_off.cpu_ptr)[slot] = 0;
+            }
         }
     }
 
-    void enc_copy_fa_only_to_snap(uint32_t slot, int32_t gs, uint32_t n_tok) {
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t hb = (size_t)n_tok * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
-            for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                size_t soff = slot * slot_stride_b + h * head_stride_b;
-                size_t doff = (size_t)gs * slot_stride_b + h * head_stride_b;
-                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + soff,
-                                ps_fa_k[fi].buf, ps_fa_k[fi].offset + doff, hb);
-                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + soff,
-                                ps_fa_v[fi].buf, ps_fa_v[fi].offset + doff, hb);
-            }
-        }
+    void enc_copy_fa_tail_to_snap(uint32_t slot, int snap_idx) {
+        if (snap_idx < 0 || (size_t)snap_idx >= prefix_cache_.size()) return;
+        const auto& sn = prefix_cache_[snap_idx];
+        if (sn.fa_tail_rem == 0u) return;
+        uint32_t last_pi = sn.pos >> KV_PAGE_SHIFT;
+        if (last_pi >= slots_[slot].fa_pages.size() || last_pi >= sn.fa_pages.size()) return;
+        enc_copy_kv_page_prefix(slots_[slot].fa_pages[last_pi], sn.fa_pages[last_pi], sn.fa_tail_rem);
     }
 
     void enc_copy_slot_to_slot(uint32_t src_slot, uint32_t dst_slot, uint32_t n_tok, bool copy_df) {
         if (src_slot == dst_slot) return;
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t hb = (size_t)n_tok * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        // Full FA pages are shared zero-copy via refcounted page table (partial tail page copied via cow_copies!)
         uint32_t gsrc = src_slot + (slots_[src_slot].gdn_buf ? MAX_SLOTS : 0u);
         size_t conv_s = 3ull * Mimo9BConfig::GDN_CONV_DIM * 2ull;
         size_t ssm_s  = Mimo9BConfig::GDN_V_HEADS * 128ull * 128ull * 4ull;
-        for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
-            for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                size_t soff = src_slot * slot_stride_b + h * head_stride_b;
-                size_t doff = dst_slot * slot_stride_b + h * head_stride_b;
-                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + soff,
-                                kv_fa_k[fi].buf, kv_fa_k[fi].offset + doff, hb);
-                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + soff,
-                                kv_fa_v[fi].buf, kv_fa_v[fi].offset + doff, hb);
-            }
-        }
         for (uint32_t gi = 0; gi < Mimo9BConfig::NUM_GDN_LAYERS; ++gi) {
             mm_enc_copy_buf(ctx_, gdn_conv[gi].buf, gdn_conv[gi].offset + gsrc * conv_s,
                             gdn_conv[gi].buf, gdn_conv[gi].offset + dst_slot * conv_s, conv_s);
@@ -2686,23 +2926,14 @@ public:
         }
     }
 
-    void enc_copy_prefix_to_snap(uint32_t slot, int32_t gs, uint32_t n_tok, bool copy_df) {
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t hb = (size_t)n_tok * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+    void enc_copy_prefix_to_snap(uint32_t slot, int snap_idx, uint32_t n_tok, bool copy_df) {
+        if (snap_idx < 0 || (size_t)snap_idx >= prefix_cache_.size()) return;
+        int32_t gs = prefix_cache_[snap_idx].gpu_slot;
+        // Full FA pages are shared zero-copy; copy only partial tail page (<= 8 MiB!) if non-aligned
+        enc_copy_fa_tail_to_snap(slot, snap_idx);
         uint32_t gslot = slot + (slots_[slot].gdn_buf ? MAX_SLOTS : 0u);
         size_t conv_s = 3ull * Mimo9BConfig::GDN_CONV_DIM * 2ull;
         size_t ssm_s  = Mimo9BConfig::GDN_V_HEADS * 128ull * 128ull * 4ull;
-        for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
-            for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                size_t soff = slot * slot_stride_b + h * head_stride_b;
-                size_t doff = (size_t)gs * slot_stride_b + h * head_stride_b;
-                mm_enc_copy_buf(ctx_, kv_fa_k[fi].buf, kv_fa_k[fi].offset + soff,
-                                ps_fa_k[fi].buf, ps_fa_k[fi].offset + doff, hb);
-                mm_enc_copy_buf(ctx_, kv_fa_v[fi].buf, kv_fa_v[fi].offset + soff,
-                                ps_fa_v[fi].buf, ps_fa_v[fi].offset + doff, hb);
-            }
-        }
         for (uint32_t gi = 0; gi < Mimo9BConfig::NUM_GDN_LAYERS; ++gi) {
             mm_enc_copy_buf(ctx_, gdn_conv[gi].buf, gdn_conv[gi].offset + gslot * conv_s,
                             ps_gdn_conv[gi].buf, ps_gdn_conv[gi].offset + (size_t)gs * conv_s, conv_s);
@@ -2722,22 +2953,13 @@ public:
         }
     }
 
-    void enc_restore_prefix_from_snap(uint32_t slot, int32_t gs, uint32_t snap_pos, uint32_t snap_df_len) {
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t hb = (size_t)snap_pos * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+    void enc_restore_prefix_from_snap(uint32_t slot, int32_t gs, uint32_t snap_pos, uint32_t snap_df_len,
+                                      uint32_t fa_src_pg = KV_INVALID_PG, uint32_t fa_dst_pg = KV_INVALID_PG, uint32_t fa_rem = 0u) {
+        if (fa_rem > 0u && fa_src_pg != KV_INVALID_PG && fa_dst_pg != KV_INVALID_PG) {
+            enc_copy_kv_page_prefix(fa_src_pg, fa_dst_pg, fa_rem);
+        }
         size_t conv_s = 3ull * Mimo9BConfig::GDN_CONV_DIM * 2ull;
         size_t ssm_s  = Mimo9BConfig::GDN_V_HEADS * 128ull * 128ull * 4ull;
-        for (uint32_t fi = 0; fi < Mimo9BConfig::NUM_FA_LAYERS; ++fi) {
-            for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                size_t soff = (size_t)gs * slot_stride_b + h * head_stride_b;
-                size_t doff = slot * slot_stride_b + h * head_stride_b;
-                mm_enc_copy_buf(ctx_, ps_fa_k[fi].buf, ps_fa_k[fi].offset + soff,
-                                kv_fa_k[fi].buf, kv_fa_k[fi].offset + doff, hb);
-                mm_enc_copy_buf(ctx_, ps_fa_v[fi].buf, ps_fa_v[fi].offset + soff,
-                                kv_fa_v[fi].buf, kv_fa_v[fi].offset + doff, hb);
-            }
-        }
         for (uint32_t gi = 0; gi < Mimo9BConfig::NUM_GDN_LAYERS; ++gi) {
             mm_enc_copy_buf(ctx_, ps_gdn_conv[gi].buf, ps_gdn_conv[gi].offset + (size_t)gs * conv_s,
                             gdn_conv[gi].buf, gdn_conv[gi].offset + slot * conv_s, conv_s);
@@ -2757,9 +2979,14 @@ public:
         }
     }
 
-    // Reserve/prepare a PrefixSnapshot slot without submitting a CB (returns victim_idx, or -1 if already cached)
-    int reserve_prefix_snap(uint32_t slot, bool with_logits, uint32_t n_tok) {
-        if (slot >= MAX_SLOTS || n_tok < 128 || slots_[slot].prompt_tokens.size() < n_tok) return -1;
+    // Reserve/prepare a PrefixSnapshot slot without submitting a CB (returns snap_idx, or -1 if already cached / skipped)
+    int reserve_prefix_snap(uint32_t slot, bool with_logits, uint32_t n_tok,
+                            int32_t protect_gs = -1, int32_t protect_slot = -1) {
+        if (slot >= MAX_SLOTS || slots_[slot].is_multimodal || n_tok < 128 || slots_[slot].prompt_tokens.size() < n_tok) return -1;
+        uint32_t full_pages = n_tok >> KV_PAGE_SHIFT;
+        uint32_t tail_rem   = n_tok & KV_PAGE_MASK;
+        uint32_t req_pages  = full_pages + (tail_rem ? 1u : 0u);
+        if (slots_[slot].fa_pages.size() < req_pages) return -1;
         const auto& toks = slots_[slot].prompt_tokens;
         for (auto& ex : prefix_cache_) {
             if (ex.pos == n_tok && ex.tokens.size() == n_tok &&
@@ -2769,12 +2996,22 @@ public:
                 return -1;
             }
         }
+        // Allocate private tail page FIRST (before mutating prefix_cache_ indices!)
+        uint32_t tail_pg = KV_INVALID_PG;
+        if (tail_rem > 0u) {
+            tail_pg = kv_alloc_page(protect_gs, protect_slot);
+            if (tail_pg == KV_INVALID_PG) return -1;
+        }
         int32_t gs = -1;
         size_t victim_idx = 0;
         if (prefix_cache_.size() < MAX_PREFIX_SNAPS) {
-            gs = (int32_t)prefix_cache_.size();
+            bool used_gs[MAX_PREFIX_SNAPS] = {};
+            for (const auto& ex : prefix_cache_) {
+                if (ex.gpu_slot >= 0 && ex.gpu_slot < (int32_t)MAX_PREFIX_SNAPS) used_gs[ex.gpu_slot] = true;
+            }
+            for (size_t g = 0; g < MAX_PREFIX_SNAPS; ++g) if (!used_gs[g]) { gs = (int32_t)g; break; }
             prefix_cache_.emplace_back();
-            victim_idx = (size_t)gs;
+            victim_idx = prefix_cache_.size() - 1u;
         } else {
             auto victim = std::min_element(prefix_cache_.begin(), prefix_cache_.end(),
                                            [](const auto& a, const auto& b) { return a.lru_tick < b.lru_tick; });
@@ -2784,12 +3021,21 @@ public:
             for (uint32_t s = 0; s < MAX_SLOTS; ++s) {
                 if (slots_[s].pending_restore_gs == gs) flush_slot_pending(s);
             }
+            kv_release_pages(victim->fa_pages);
         }
         auto& snap = prefix_cache_[victim_idx];
         snap = PrefixSnapshot{};
         snap.gpu_slot = gs;
         snap.tokens.assign(toks.begin(), toks.begin() + n_tok);
         snap.pos = n_tok;
+        snap.fa_tail_rem = tail_rem;
+        snap.fa_pages.reserve(req_pages);
+        for (uint32_t pi = 0; pi < full_pages; ++pi) {
+            uint32_t pg = slots_[slot].fa_pages[pi];
+            snap.fa_pages.push_back(pg);
+            if (pg < kv_pool_pages_) ++kv_page_ref_[pg];
+        }
+        if (tail_rem > 0u) snap.fa_pages.push_back(tail_pg);
         snap.mtp_pos = slots_[slot].mtp_pos;
         snap.mtp_primed = slots_[slot].mtp_primed;
         snap.lru_tick = ++prefix_lru_;
@@ -2798,7 +3044,7 @@ public:
 
     void slot_save_prefix(uint32_t slot, bool with_logits = true, uint32_t snap_len = 0) {
         uint32_t n_tok = snap_len ? snap_len : slots_[slot].pos;
-        if (slot >= MAX_SLOTS || n_tok < 128 || slots_[slot].prompt_tokens.size() < n_tok) return;
+        if (slot >= MAX_SLOTS || slots_[slot].is_multimodal || n_tok < 128 || slots_[slot].prompt_tokens.size() < n_tok) return;
         flush_slot_pending(slot);
         int idx = reserve_prefix_snap(slot, with_logits, n_tok);
         if (idx < 0) return;
@@ -2810,19 +3056,27 @@ public:
         }
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
-        enc_copy_prefix_to_snap(slot, snap.gpu_slot, n_tok, copy_df);
+        enc_copy_prefix_to_snap(slot, idx, n_tok, copy_df);
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
 
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        if (snap.mtp_primed && snap.mtp_pos > 0) {
-            size_t mhb = (size_t)snap.mtp_pos * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        if (snap.mtp_primed && snap.mtp_pos > 0 && kv_mtp_k.buf != nullptr) {
+            size_t page_b = (size_t)Mimo9BConfig::FA_KV_HEADS * KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t head_b = (size_t)KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t row_b  = (size_t)Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t mhb = (size_t)snap.mtp_pos * row_b;
             snap.mtp_k.resize(mhb * Mimo9BConfig::FA_KV_HEADS);
             snap.mtp_v.resize(mhb * Mimo9BConfig::FA_KV_HEADS);
+            uint32_t np = (snap.mtp_pos + KV_PAGE_SIZE - 1u) >> KV_PAGE_SHIFT;
             for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                std::memcpy(snap.mtp_k.data() + h * mhb, (const uint8_t*)kv_mtp_k.cpu_ptr + slot * slot_stride_b + h * head_stride_b, mhb);
-                std::memcpy(snap.mtp_v.data() + h * mhb, (const uint8_t*)kv_mtp_v.cpu_ptr + slot * slot_stride_b + h * head_stride_b, mhb);
+                for (uint32_t pi = 0; pi < np; ++pi) {
+                    uint32_t pg = slots_[slot].fa_pages[pi];
+                    uint32_t cnt = std::min<uint32_t>(KV_PAGE_SIZE, snap.mtp_pos - (pi << KV_PAGE_SHIFT));
+                    size_t sb = (size_t)pg * page_b + (size_t)h * head_b;
+                    size_t db = (size_t)h * mhb + (size_t)(pi << KV_PAGE_SHIFT) * row_b;
+                    std::memcpy(snap.mtp_k.data() + db, (const uint8_t*)kv_mtp_k.cpu_ptr + sb, (size_t)cnt * row_b);
+                    std::memcpy(snap.mtp_v.data() + db, (const uint8_t*)kv_mtp_v.cpu_ptr + sb, (size_t)cnt * row_b);
+                }
             }
         }
         snap.h_last.resize(Mimo9BConfig::H * 2ull);
@@ -2836,10 +3090,11 @@ public:
 
     uint32_t try_restore_prefix(uint32_t slot, const int32_t* toks, uint32_t n_toks,
                                 bool* exact_hit = nullptr, int32_t* defer_gs = nullptr,
-                                uint32_t* defer_df_len = nullptr) {
+                                uint32_t* defer_df_len = nullptr, KvPageCopy* defer_fa_copy = nullptr) {
         if (exact_hit) *exact_hit = false;
         if (defer_gs) *defer_gs = -1;
         if (defer_df_len) *defer_df_len = 0u;
+        if (defer_fa_copy) *defer_fa_copy = KvPageCopy{KV_INVALID_PG, KV_INVALID_PG, 0u};
         int best_i = -1;
         uint32_t best_len = 0;
         for (size_t i = 0; i < prefix_cache_.size(); ++i) {
@@ -2853,9 +3108,41 @@ public:
         }
         if (best_i < 0) return 0;
 
-        auto& snap = prefix_cache_[best_i];
-        snap.lru_tick = ++prefix_lru_;
+        prefix_cache_[best_i].lru_tick = ++prefix_lru_;
+        int32_t snap_gs = prefix_cache_[best_i].gpu_slot;
+        uint32_t snap_pos = prefix_cache_[best_i].pos;
+        uint32_t full_pages = snap_pos >> KV_PAGE_SHIFT;
+        uint32_t tail_rem   = snap_pos & KV_PAGE_MASK;
+        uint32_t dst_tail_pg = KV_INVALID_PG;
+        if (tail_rem > 0u) {
+            dst_tail_pg = kv_alloc_page(snap_gs, (int32_t)slot);
+            if (dst_tail_pg == KV_INVALID_PG) return 0;
+        }
+        // Re-locate snapshot by snap_gs in case kv_alloc_page evicted another entry
+        int snap_idx = -1;
+        for (size_t i = 0; i < prefix_cache_.size(); ++i) {
+            if (prefix_cache_[i].gpu_slot == snap_gs) { snap_idx = (int)i; break; }
+        }
+        if (snap_idx < 0) { kv_release_one(dst_tail_pg); return 0; }
+        auto& snap = prefix_cache_[snap_idx];
         bool is_exact = (snap.pos == n_toks && !snap.last_logits.empty());
+
+        // Zero-copy share full pages [0 .. full_pages - 1] + assign private tail page if tail_rem > 0
+        slots_[slot].fa_pages.clear();
+        slots_[slot].fa_pages.reserve(full_pages + (tail_rem ? 1u : 0u));
+        for (uint32_t pi = 0; pi < full_pages; ++pi) {
+            uint32_t pg = snap.fa_pages[pi];
+            slots_[slot].fa_pages.push_back(pg);
+            if (pg < kv_pool_pages_) ++kv_page_ref_[pg];
+            kv_set_slot_pt(slot, pi, pg);
+        }
+        uint32_t src_tail_pg = KV_INVALID_PG;
+        if (tail_rem > 0u) {
+            src_tail_pg = snap.fa_pages[full_pages];
+            slots_[slot].fa_pages.push_back(dst_tail_pg);
+            kv_set_slot_pt(slot, full_pages, dst_tail_pg);
+        }
+
         if (W_.dflash.loaded) {
             if (snap.df_len > 0) {
                 slots_[slot].df_len = snap.pos;
@@ -2872,26 +3159,44 @@ public:
                 slots_[slot].pending_restore_gs     = snap.gpu_slot;
                 slots_[slot].pending_restore_pos    = snap.pos;
                 slots_[slot].pending_restore_df_len = snap.df_len;
+                if (tail_rem > 0u && src_tail_pg < kv_pool_pages_) {
+                    ++kv_page_ref_[src_tail_pg];
+                    slots_[slot].pending_restore_fa_src_pg = src_tail_pg;
+                    slots_[slot].pending_restore_fa_dst_pg = dst_tail_pg;
+                    slots_[slot].pending_restore_fa_rem    = tail_rem;
+                }
             } else {
                 // Move 37 R9: Defer GPU restore blits into the first suffix prefill CB (eliminates extra CB sync!)
                 *defer_gs = snap.gpu_slot;
                 if (defer_df_len) *defer_df_len = snap.df_len;
+                if (defer_fa_copy && tail_rem > 0u && src_tail_pg < kv_pool_pages_) {
+                    ++kv_page_ref_[src_tail_pg];
+                    *defer_fa_copy = KvPageCopy{src_tail_pg, dst_tail_pg, tail_rem};
+                }
             }
         } else {
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
-            enc_restore_prefix_from_snap(slot, snap.gpu_slot, snap.pos, snap.df_len);
+            enc_restore_prefix_from_snap(slot, snap.gpu_slot, snap.pos, snap.df_len, src_tail_pg, dst_tail_pg, tail_rem);
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
         }
 
-        size_t slot_stride_b = (size_t)Mimo9BConfig::FA_KV_HEADS * max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        size_t head_stride_b = (size_t)max_ctx_ * Mimo9BConfig::FA_HEAD_DIM * 2ull;
-        if (snap.mtp_primed && snap.mtp_pos > 0) {
-            size_t mhb = (size_t)snap.mtp_pos * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+        if (snap.mtp_primed && snap.mtp_pos > 0 && kv_mtp_k.buf != nullptr) {
+            size_t page_b = (size_t)Mimo9BConfig::FA_KV_HEADS * KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t head_b = (size_t)KV_PAGE_SIZE * Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t row_b  = (size_t)Mimo9BConfig::FA_HEAD_DIM * 2ull;
+            size_t mhb = (size_t)snap.mtp_pos * row_b;
+            uint32_t np = (snap.mtp_pos + KV_PAGE_SIZE - 1u) >> KV_PAGE_SHIFT;
             for (uint32_t h = 0; h < Mimo9BConfig::FA_KV_HEADS; ++h) {
-                std::memcpy((uint8_t*)kv_mtp_k.cpu_ptr + slot * slot_stride_b + h * head_stride_b, snap.mtp_k.data() + h * mhb, mhb);
-                std::memcpy((uint8_t*)kv_mtp_v.cpu_ptr + slot * slot_stride_b + h * head_stride_b, snap.mtp_v.data() + h * mhb, mhb);
+                for (uint32_t pi = 0; pi < np; ++pi) {
+                    uint32_t pg = slots_[slot].fa_pages[pi];
+                    uint32_t cnt = std::min<uint32_t>(KV_PAGE_SIZE, snap.mtp_pos - (pi << KV_PAGE_SHIFT));
+                    size_t db = (size_t)pg * page_b + (size_t)h * head_b;
+                    size_t sb = (size_t)h * mhb + (size_t)(pi << KV_PAGE_SHIFT) * row_b;
+                    std::memcpy((uint8_t*)kv_mtp_k.cpu_ptr + db, snap.mtp_k.data() + sb, (size_t)cnt * row_b);
+                    std::memcpy((uint8_t*)kv_mtp_v.cpu_ptr + db, snap.mtp_v.data() + sb, (size_t)cnt * row_b);
+                }
             }
         }
         std::memcpy(slot_h_last[slot].cpu_ptr, snap.h_last.data(), Mimo9BConfig::H * 2ull);
@@ -2950,13 +3255,24 @@ public:
         bool want_df = (use_dflash_ && W_.dflash.loaded && (c64_spec_ != 0u || n_req <= 32u));
         uint32_t max_bat_toks = want_df ? MAX_DF_CAP_ROWS : MAX_CHUNK;
 
+        std::vector<KvPageCopy> cow_copies;
         for (uint32_t i = 0; i < n_req; ++i) {
             uint32_t s = slot_ids[i];
             uint32_t nt = n_toks_arr[i];
-            if (s >= MAX_SLOTS || nt == 0u || nt >= max_ctx_ || B_tot + nt > max_bat_toks) return -1;
+            if (s >= MAX_SLOTS || nt == 0u || nt >= max_ctx_ || B_tot + nt > max_bat_toks) {
+                for (uint32_t j = 0; j < i; ++j) slot_reset(slot_ids[j], false);
+                kv_finish_cow_copies(cow_copies);
+                return -1;
+            }
             slot_reset(s, false); // Move 37 R7: zero_init_gdn=true on GPU eliminates 48MB/slot CPU memset!
-            if (cached_out) cached_out[i] = 0u;
             slots_[s].active = true;
+            slots_[s].last_used_tick = ++slot_lru_;
+            if (!kv_ensure_writable(s, 0u, nt, cow_copies)) {
+                for (uint32_t j = 0; j <= i; ++j) slot_reset(slot_ids[j], false);
+                kv_finish_cow_copies(cow_copies);
+                return -1;
+            }
+            if (cached_out) cached_out[i] = 0u;
             slots_[s].sp.temperature = temps[i];
             slots_[s].sp.top_k = top_ks[i];
             slots_[s].sp.top_p = top_ps[i];
@@ -3057,7 +3373,7 @@ public:
                 for (uint32_t k = 0; k < MAX_SLOTS; ++k) {
                     uint32_t os = (k == 0u) ? slot : (k == slot ? 0u : k);
                     const auto& sm = slots_[os];
-                    if (sm.active || sm.pos < 128u || sm.pos >= n_toks || sm.pos <= best_snap || sm.pos <= live_len) continue;
+                    if (sm.active || sm.is_multimodal || sm.pos < 128u || sm.pos >= n_toks || sm.pos <= best_snap || sm.pos <= live_len) continue;
                     if (sm.pending_restore_gs >= 0 || sm.pending_gdn_commit > 0 || sm.pending_fa_copy_cnt > 0 || sm.pending_df_cnt > 0) continue;
                     if (sm.history.size() >= sm.pos && std::memcmp(sm.history.data(), toks, sm.pos * sizeof(int32_t)) == 0) {
                         live_src = (int32_t)os;
@@ -3073,33 +3389,81 @@ public:
         int32_t inline_copy_src_slot = -1;
         bool inline_copy_src_df = false;
         uint32_t cached = 0u;
+        std::vector<KvPageCopy> cow_copies;
 
         if (live_src >= 0) {
-            cached = live_len;
             if ((uint32_t)live_src == slot) {
+                cached = live_len;
+                slots_[slot].active = true;
+                slots_[slot].last_used_tick = ++slot_lru_;
                 slots_[slot].ngram_cooldown = 0;
                 slots_[slot].ngram_streak = 0;
             } else {
+                uint32_t full_pages = live_len >> KV_PAGE_SHIFT;
+                uint32_t tail_rem   = live_len & KV_PAGE_MASK;
+                uint32_t req_pages  = full_pages + (tail_rem ? 1u : 0u);
                 uint32_t src_df_start = slots_[live_src].df_ctx_start;
                 bool src_has_df = (W_.dflash.loaded && slots_[live_src].df_len == live_len);
                 slot_reset(slot, false);
-                slots_[slot].pos = live_len;
-                slots_[slot].gdn_buf = 0;
-                slots_[slot].df_len = live_len;
-                slots_[slot].df_ctx_start = src_has_df ? src_df_start : live_len;
-                std::memcpy(slot_h_last[slot].cpu_ptr, slot_h_last[live_src].cpu_ptr, Mimo9BConfig::H * 2ull);
-                inline_copy_src_slot = live_src;
-                inline_copy_src_df = src_has_df;
+                slots_[slot].active = true;
+                slots_[slot].last_used_tick = ++slot_lru_;
+                bool live_ok = (slots_[live_src].fa_pages.size() >= req_pages);
+                uint32_t dst_tail_pg = KV_INVALID_PG;
+                if (live_ok && tail_rem > 0u) {
+                    dst_tail_pg = kv_alloc_page(-1, live_src);
+                    if (dst_tail_pg == KV_INVALID_PG) live_ok = false;
+                }
+                if (live_ok) {
+                    cached = live_len;
+                    slots_[slot].fa_pages.reserve(req_pages);
+                    for (uint32_t pi = 0; pi < full_pages; ++pi) {
+                        uint32_t pg = slots_[live_src].fa_pages[pi];
+                        slots_[slot].fa_pages.push_back(pg);
+                        if (pg < kv_pool_pages_) ++kv_page_ref_[pg];
+                        kv_set_slot_pt(slot, pi, pg);
+                    }
+                    if (tail_rem > 0u) {
+                        uint32_t src_tail_pg = slots_[live_src].fa_pages[full_pages];
+                        if (src_tail_pg < kv_pool_pages_) ++kv_page_ref_[src_tail_pg];
+                        slots_[slot].fa_pages.push_back(dst_tail_pg);
+                        kv_set_slot_pt(slot, full_pages, dst_tail_pg);
+                        cow_copies.push_back({src_tail_pg, dst_tail_pg, tail_rem});
+                    }
+                    slots_[slot].pos = live_len;
+                    slots_[slot].gdn_buf = 0;
+                    slots_[slot].df_len = live_len;
+                    slots_[slot].df_ctx_start = src_has_df ? src_df_start : live_len;
+                    std::memcpy(slot_h_last[slot].cpu_ptr, slot_h_last[live_src].cpu_ptr, Mimo9BConfig::H * 2ull);
+                    inline_copy_src_slot = live_src;
+                    inline_copy_src_df = src_has_df;
+                } else {
+                    live_src = -1;
+                    cached = 0u;
+                }
             }
-        } else {
+        }
+        if (live_src < 0) {
             slot_reset(slot, false);
+            slots_[slot].active = true;
+            slots_[slot].last_used_tick = ++slot_lru_;
+            KvPageCopy defer_fa_copy{KV_INVALID_PG, KV_INVALID_PG, 0u};
             cached = try_restore_prefix(slot, toks, n_toks, &exact_hit,
                                         want_mtp ? nullptr : &inline_restore_gs,
-                                        want_mtp ? nullptr : &inline_restore_df_len);
+                                        want_mtp ? nullptr : &inline_restore_df_len,
+                                        want_mtp ? nullptr : &defer_fa_copy);
+            if (defer_fa_copy.n_tok > 0u) cow_copies.push_back(defer_fa_copy);
+        }
+        if (!exact_hit && cached < n_toks) {
+            if (!kv_ensure_writable(slot, cached, n_toks, cow_copies, inline_restore_gs, inline_copy_src_slot)) {
+                kv_finish_cow_copies(cow_copies);
+                slot_reset(slot, false);
+                return -1;
+            }
         }
         if (cached_out) *cached_out = cached;
 
         slots_[slot].active = true;
+        slots_[slot].last_used_tick = ++slot_lru_;
         slots_[slot].sp.temperature = temperature;
         slots_[slot].sp.top_k = top_k;
         slots_[slot].sp.top_p = top_p;
@@ -3138,7 +3502,7 @@ public:
         constexpr uint32_t DF_PF_WIN = 256u;
         uint32_t df_start_needed = (n_toks > DF_PF_WIN) ? (n_toks - DF_PF_WIN) : 0u;
         if (!exact_hit) {
-            if (cached == 0u) {
+            if (cached == 0u || df_start_needed > cached) {
                 slots_[slot].df_ctx_start = df_start_needed;
             } else if (df_start_needed < slots_[slot].df_ctx_start) {
                 df_start_needed = slots_[slot].df_ctx_start;
@@ -3147,6 +3511,7 @@ public:
         uint32_t last_B = 1u;
         uint64_t prev_ticket = 0ull, prev_prev_ticket = 0ull;
         uint32_t chunk_idx = 0u;
+        bool cow_encoded = false;
 
         while (pos < n_toks) {
             uint32_t B = std::min<uint32_t>(MAX_CHUNK, n_toks - pos);
@@ -3176,7 +3541,7 @@ public:
             uint32_t gdn_chk_r = 0u;
             int32_t  gdn_chk_gs = -1;
             if (inline_mid_chk) {
-                inline_snap_idx = reserve_prefix_snap(slot, false, split_pt);
+                inline_snap_idx = reserve_prefix_snap(slot, false, split_pt, inline_restore_gs, inline_copy_src_slot);
                 if (inline_snap_idx >= 0) {
                     gdn_chk_r  = split_pt - pos;
                     gdn_chk_gs = prefix_cache_[inline_snap_idx].gpu_slot;
@@ -3186,15 +3551,22 @@ public:
             uint64_t mask = slots_[slot].gdn_buf ? (1ull << slot) : 0ull;
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
+            bool need_pre_bar = false;
+            if (!cow_encoded && !cow_copies.empty()) {
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                cow_encoded = true;
+                need_pre_bar = true;
+            }
             if (inline_restore_gs >= 0) {
                 enc_restore_prefix_from_snap(slot, inline_restore_gs, cached, inline_restore_df_len);
-                mm_enc_barrier(ctx_);
                 inline_restore_gs = -1;
+                need_pre_bar = true;
             } else if (inline_copy_src_slot >= 0) {
                 enc_copy_slot_to_slot((uint32_t)inline_copy_src_slot, slot, cached, inline_copy_src_df);
-                mm_enc_barrier(ctx_);
                 inline_copy_src_slot = -1;
+                need_pre_bar = true;
             }
+            if (need_pre_bar) mm_enc_barrier(ctx_);
             uint32_t pf_topk = (gpu_topk_mode_ >= 1 && is_last && temperature > 1e-5f && top_k >= 1 && top_k <= 64) ? (uint32_t)top_k : 0u;
             enc_forward_32layers(B, B, slot, pos, (B > 1), mask, mask, false, is_last, B - 1, 1, need_df,
                                  nullptr, 0u, nullptr, 0u, 0u, pf_topk, (pos == 0u),
@@ -3224,12 +3596,12 @@ public:
                 }
             }
             if (inline_mid_chk && inline_snap_idx >= 0) {
-                // GDN conv + SSM already written inline to ps_gdn_*[gdn_chk_gs]; copy FA KV [0..split_pt) only!
+                // GDN conv + SSM already written inline to ps_gdn_*[gdn_chk_gs]; copy partial FA tail page only!
                 mm_enc_barrier(ctx_);
-                enc_copy_fa_only_to_snap(slot, gdn_chk_gs, split_pt);
+                enc_copy_fa_tail_to_snap(slot, inline_snap_idx);
             } else if (do_inline_snap) {
                 uint32_t sp_pos = pos + B;
-                inline_snap_idx = reserve_prefix_snap(slot, false, sp_pos);
+                inline_snap_idx = reserve_prefix_snap(slot, false, sp_pos, inline_restore_gs, inline_copy_src_slot);
                 if (inline_snap_idx >= 0) {
                     auto& sn = prefix_cache_[inline_snap_idx];
                     bool copy_df = (W_.dflash.loaded && slots_[slot].df_len >= sp_pos);
@@ -3238,7 +3610,7 @@ public:
                         sn.df_ctx_start = slots_[slot].df_ctx_start;
                     }
                     mm_enc_barrier(ctx_);
-                    enc_copy_prefix_to_snap(slot, sn.gpu_slot, sp_pos, copy_df);
+                    enc_copy_prefix_to_snap(slot, inline_snap_idx, sp_pos, copy_df);
                 }
             }
             mm_enc_end(ctx_);
@@ -3280,6 +3652,7 @@ public:
                 slots_[slot].mtp_pos = saved_mp;
             }
         }
+        kv_finish_cow_copies(cow_copies);
 
         if (!exact_hit) {
             std::memcpy(slot_h_last[slot].cpu_ptr,
@@ -3300,11 +3673,143 @@ public:
         return 0;
     }
 
+    // ---- Multimodal Vision Prefill (Qwen-VL 3D Interleaved M-RoPE, bypasses text prefix cache) ----
+    int slot_prefill_embeds(
+        uint32_t slot, const int32_t* toks, uint32_t n_toks,
+        const int32_t* mm_positions, const uint16_t* mm_embeds_bf16, uint32_t num_mm_tokens,
+        const int32_t* pos_3d, int32_t mrope_delta,
+        float temperature, int32_t top_k, float top_p, uint64_t seed,
+        uint32_t* cached_out, double* pf_ms_out, int32_t* first_tok_out
+    ) {
+        ensure_worker_qos();
+        if (slot >= MAX_SLOTS || n_toks == 0u || n_toks >= max_ctx_) return -1;
+        auto t0 = std::chrono::steady_clock::now();
+
+        for (uint32_t os = 0; os < MAX_SLOTS; ++os) {
+            if (os != slot && (slots_[os].pending_restore_gs >= 0 || slots_[os].pending_df_cnt > 0 || slots_[os].pending_gdn_commit > 0 || slots_[os].pending_fa_copy_cnt > 0)) {
+                flush_slot_pending(os);
+            }
+        }
+
+        slot_reset(slot, false);
+        slots_[slot].active = true;
+        slots_[slot].last_used_tick = ++slot_lru_;
+        std::vector<KvPageCopy> cow_copies;
+        if (!kv_ensure_writable(slot, 0u, n_toks, cow_copies)) {
+            kv_finish_cow_copies(cow_copies);
+            slot_reset(slot, false);
+            return -1;
+        }
+        slots_[slot].is_multimodal = true;
+        slots_[slot].rope_pos_offset = mrope_delta;
+        ((int32_t*)sc_slot_rope_off.cpu_ptr)[slot] = mrope_delta;
+        slots_[slot].sp.temperature = temperature;
+        slots_[slot].sp.top_k = top_k;
+        slots_[slot].sp.top_p = top_p;
+        slots_[slot].sp.rng_state = seed ? seed : 0x9E3779B97F4A7C15ull;
+        slots_[slot].prompt_tokens.assign(toks, toks + n_toks);
+        if (cached_out) *cached_out = 0u;
+
+        bool want_df = (use_dflash_ && W_.dflash.loaded);
+        constexpr uint32_t DF_PF_WIN = 256u;
+        uint32_t df_start_needed = (n_toks > DF_PF_WIN) ? (n_toks - DF_PF_WIN) : 0u;
+        slots_[slot].df_ctx_start = df_start_needed;
+
+        const uint16_t* emb_tbl = (const uint16_t*)W_.embed_tokens.cpu_ptr;
+        uint16_t* h_dst = (uint16_t*)sc_h.cpu_ptr;
+        constexpr size_t H = Mimo9BConfig::H;
+
+        uint32_t pos = 0u;
+        uint32_t last_B = 1u;
+        while (pos < n_toks) {
+            uint32_t B = std::min<uint32_t>(MAX_CHUNK, n_toks - pos);
+            bool is_last = (pos + B == n_toks);
+            bool need_df = (want_df && (pos + B > df_start_needed));
+            last_B = B;
+
+            // Populate sc_h with text token embeddings, then scatter BF16 vision embeddings at mm_positions
+            for (uint32_t i = 0; i < B; ++i) {
+                uint32_t tid = (uint32_t)toks[pos + i];
+                if (tid >= Mimo9BConfig::VOCAB_SIZE) tid = 0u;
+                std::memcpy(h_dst + (size_t)i * H, emb_tbl + (size_t)tid * H, H * 2ull);
+            }
+            if (mm_positions && mm_embeds_bf16 && num_mm_tokens > 0u) {
+                uint32_t pos_end = pos + B;
+                for (uint32_t m = 0; m < num_mm_tokens; ++m) {
+                    int32_t mp = mm_positions[m];
+                    if (mp >= (int32_t)pos && mp < (int32_t)pos_end) {
+                        uint32_t local_i = (uint32_t)mp - pos;
+                        std::memcpy(h_dst + (size_t)local_i * H, mm_embeds_bf16 + (size_t)m * H, H * 2ull);
+                    }
+                }
+            }
+
+            int32_t*  si = (int32_t*)sc_slot_ids.cpu_ptr;
+            uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
+            for (uint32_t i = 0; i < B; ++i) { si[i] = (int32_t)slot; pi[i] = pos + i; }
+
+            if (pos_3d != nullptr) {
+                int32_t* p3_dst = (int32_t*)sc_pos_ids_3d.cpu_ptr;
+                for (uint32_t axis = 0; axis < 3u; ++axis) {
+                    std::memcpy(p3_dst + (size_t)axis * B,
+                                pos_3d + (size_t)axis * n_toks + pos,
+                                (size_t)B * sizeof(int32_t));
+                }
+            }
+
+            uint32_t ing_off = need_df ? ((pos < df_start_needed) ? (df_start_needed - pos) : 0u) : 0u;
+            uint32_t ing_cnt = need_df ? (B - ing_off) : 0u;
+            uint32_t pf_topk = (gpu_topk_mode_ >= 1 && is_last && temperature > 1e-5f && top_k >= 1 && top_k <= 64) ? (uint32_t)top_k : 0u;
+
+            mm_cmd_begin(ctx_);
+            mm_enc_begin(ctx_);
+            enc_forward_32layers(B, B, slot, pos, (B > 1), 0ull, 0ull, false, is_last, B - 1, 1, need_df,
+                                 nullptr, 0u, nullptr, 0u, 0u, pf_topk, (pos == 0u),
+                                 0u, -1, ing_off, 0u,
+                                 /*skip_embed=*/true,
+                                 /*pos_3d_addr=*/(pos_3d != nullptr ? sc_pos_ids_3d.gpu_addr : 0ull),
+                                 /*has_rope_offset=*/(pos_3d == nullptr && mrope_delta != 0));
+            if (need_df) {
+                if (is_last) {
+                    slots_[slot].pending_df_row_off = 0u;
+                    slots_[slot].pending_df_pos     = pos + ing_off;
+                    slots_[slot].pending_df_cnt     = ing_cnt;
+                    slots_[slot].pending_df_use_map = false;
+                    slots_[slot].df_len             = pos + B;
+                } else {
+                    enc_dflash_ingest(slot, 0u, ing_cnt, pos + ing_off);
+                    slots_[slot].df_len = pos + B;
+                }
+            }
+            mm_enc_end(ctx_);
+            mm_cmd_submit_and_wait(ctx_, nullptr);
+            pos += B;
+        }
+        kv_finish_cow_copies(cow_copies);
+
+        std::memcpy(slot_h_last[slot].cpu_ptr,
+                    (const uint8_t*)sc_h.cpu_ptr + (size_t)(last_B - 1) * Mimo9BConfig::H * 2ull,
+                    Mimo9BConfig::H * 2ull);
+        slots_[slot].pos = n_toks;
+        slots_[slot].mtp_primed = false;
+
+        uint32_t pf_res_topk = (gpu_topk_mode_ >= 1 && temperature > 1e-5f && top_k >= 1 && top_k <= 64) ? (uint32_t)top_k : 0u;
+        int32_t first_tok = sample_row(0, slots_[slot].sp, pf_res_topk);
+        slots_[slot].last_tok = first_tok;
+        slots_[slot].history.clear();
+        slots_[slot].history.reserve(512);
+        slots_[slot].history.push_back(first_tok);
+        if (first_tok_out) *first_tok_out = first_tok;
+        if (pf_ms_out) *pf_ms_out = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return 0;
+    }
+
     // ---- Single-user Decode Step (Escalating 8-Gram -> DFlash Block-16 / Tree -> MTP -> AR) ----
     int step_c1(uint32_t slot, int32_t rem_tokens, int32_t* out_toks, int32_t* out_cnt, int32_t max_emit_cap = 16) {
         ensure_worker_qos();
         if (slot >= MAX_SLOTS || !slots_[slot].active || rem_tokens <= 0) return -1;
         auto& sm = slots_[slot];
+        bool has_rope_off = (sm.rope_pos_offset != 0);
 
         // 0. Move 37 R9/R10: Edit-Boundary >=10-Gram Cooldown-Bypass + Escalating K=15->31->63->127 (B=128 verify!) Lossless Greedy PLD!
         if (use_ngram_ && sm.sp.temperature <= 1e-5f && rem_tokens > 4 && sm.pos + 130u < max_ctx_) {
@@ -3323,6 +3828,11 @@ public:
                 if (in_cd) sm.ngram_cooldown = 0u;
                 uint32_t start = sm.pos;
                 uint32_t B_ver = ng_k + 1u;
+                std::vector<KvPageCopy> cow_copies;
+                if (!kv_ensure_writable(slot, start, start + B_ver, cow_copies, sm.pending_restore_gs)) {
+                    kv_finish_cow_copies(cow_copies);
+                    return -1;
+                }
                 int32_t*  ti = (int32_t*)sc_tok_ids.cpu_ptr;
                 int32_t*  si = (int32_t*)sc_slot_ids.cpu_ptr;
                 uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
@@ -3333,14 +3843,26 @@ public:
                 uint64_t in_mask  = sm.gdn_buf ? (1ull << slot) : 0ull;
                 uint64_t out_mask = sm.gdn_buf ? 0ull : (1ull << slot);
                 bool cap_df = (use_dflash_ && W_.dflash.loaded && sm.df_len == sm.pos);
+                uint32_t rel_src_pg = KV_INVALID_PG;
 
                 mm_cmd_begin(ctx_);
                 mm_enc_begin(ctx_);
+                bool need_bar = false;
                 if (sm.pending_restore_gs >= 0) {
-                    enc_restore_prefix_from_snap(slot, sm.pending_restore_gs, sm.pending_restore_pos, sm.pending_restore_df_len);
-                    mm_enc_barrier(ctx_);
+                    enc_restore_prefix_from_snap(slot, sm.pending_restore_gs, sm.pending_restore_pos, sm.pending_restore_df_len,
+                                                 sm.pending_restore_fa_src_pg, sm.pending_restore_fa_dst_pg, sm.pending_restore_fa_rem);
+                    rel_src_pg = sm.pending_restore_fa_src_pg;
+                    sm.pending_restore_fa_src_pg = KV_INVALID_PG;
+                    sm.pending_restore_fa_dst_pg = KV_INVALID_PG;
+                    sm.pending_restore_fa_rem = 0u;
                     sm.pending_restore_gs = -1;
+                    need_bar = true;
                 }
+                if (!cow_copies.empty()) {
+                    for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                    need_bar = true;
+                }
+                if (need_bar) mm_enc_barrier(ctx_);
                 if (sm.pending_fa_copy_cnt > 0) {
                     enc_fa_tree_copy(slot, sm.pending_fa_src_pos, sm.pending_fa_dst_pos, sm.pending_fa_copy_cnt);
                     sm.pending_fa_copy_cnt = 0;
@@ -3399,9 +3921,12 @@ public:
                     }
                     sm.pending_df_cnt = 0;
                 }
-                enc_forward_32layers(B_ver, B_ver, slot, start, false, in_mask, out_mask, true, true, 0, B_ver, cap_df);
+                enc_forward_32layers(B_ver, B_ver, slot, start, false, in_mask, out_mask, true, true, 0, B_ver, cap_df,
+                                     nullptr, 0u, nullptr, 0u, 0u, 0u, false, 0u, -1, 0u, 0u, false, 0ull, has_rope_off);
                 mm_enc_end(ctx_);
                 mm_cmd_submit_and_wait(ctx_, nullptr);
+                if (rel_src_pg != KV_INVALID_PG) kv_release_one(rel_src_pg);
+                kv_finish_cow_copies(cow_copies);
 
                 const int32_t* targ = (const int32_t*)sc_argmax_out.cpu_ptr;
                 uint32_t acc = 0u;
@@ -3696,14 +4221,25 @@ public:
             uint64_t in_mask  = sm.gdn_buf ? (1ull << slot) : 0ull;
             uint64_t out_mask = sm.gdn_buf ? 0ull : (1ull << slot);
 
+            std::vector<KvPageCopy> cow_copies;
+            if (!kv_ensure_writable(slot, start, start + B_ver, cow_copies)) {
+                kv_finish_cow_copies(cow_copies);
+                return -1;
+            }
             auto tv0 = std::chrono::steady_clock::now();
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
+            if (!cow_copies.empty()) {
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                mm_enc_barrier(ctx_);
+            }
             uint32_t ver_topk = (gpu_topk_mode_ >= 2 && stochastic && sm.sp.top_k >= 1 && sm.sp.top_k <= 64) ? (uint32_t)sm.sp.top_k : 0u;
             enc_forward_32layers(B_ver, B_ver, slot, start, false, in_mask, out_mask, true, true, 0, B_ver, true,
-                                 nullptr, tree_base_pos, use_tree ? tree_mask_p : nullptr, tree_fork_pack, tree_start_pack, ver_topk);
+                                 nullptr, tree_base_pos, use_tree ? tree_mask_p : nullptr, tree_fork_pack, tree_start_pack, ver_topk,
+                                 false, 0u, -1, 0u, 0u, false, 0ull, has_rope_off);
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
+            kv_finish_cow_copies(cow_copies);
             double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             if (B_ver >= 1u && B_ver <= 16u && v_ms > 1.0 && v_ms < 120.0) {
                 float v_eff = std::max(1.0f, (float)v_ms - (use_tree ? 0.28f : 0.0f));
@@ -3895,14 +4431,26 @@ public:
         if (!use_mtp_ || !W_.mtp.present || kv_mtp_k.buf == nullptr || !sm.mtp_primed || mtp_k_ == 0 ||
             rem_tokens == 1 || sm.pos + mtp_k_ + 2 >= max_ctx_) {
             flush_slot_pending(slot);
+            if (sm.pos >= max_ctx_) return -1;
+            std::vector<KvPageCopy> cow_copies;
+            if (!kv_ensure_writable(slot, sm.pos, sm.pos + 1u, cow_copies)) {
+                kv_finish_cow_copies(cow_copies);
+                return -1;
+            }
             ((int32_t*)sc_tok_ids.cpu_ptr)[0] = sm.last_tok;
             ((int32_t*)sc_slot_ids.cpu_ptr)[0] = (int32_t)slot;
             ((uint32_t*)sc_pos_ids.cpu_ptr)[0] = sm.pos;
             uint64_t mask = sm.gdn_buf ? (1ull << slot) : 0ull;
             mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+            if (!cow_copies.empty()) {
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                mm_enc_barrier(ctx_);
+            }
             uint32_t ar_topk = (gpu_topk_mode_ >= 1 && sm.sp.temperature > 1e-5f && sm.sp.top_k >= 1 && sm.sp.top_k <= 64) ? (uint32_t)sm.sp.top_k : 0u;
-            enc_forward_32layers(1, 1, slot, sm.pos, false, mask, mask, false, true, 0, 1, false, nullptr, 0u, nullptr, 0u, 0u, ar_topk);
+            enc_forward_32layers(1, 1, slot, sm.pos, false, mask, mask, false, true, 0, 1, false,
+                                 nullptr, 0u, nullptr, 0u, 0u, ar_topk, false, 0u, -1, 0u, 0u, false, 0ull, has_rope_off);
             mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+            kv_finish_cow_copies(cow_copies);
             int32_t nxt = sample_row(0, sm.sp, ar_topk);
             sm.pos += 1; sm.mtp_primed = false; sm.last_tok = nxt;
             sm.history.push_back(nxt);
@@ -3919,6 +4467,11 @@ public:
         int32_t draft_toks[8];
         draft_toks[0] = sm.last_tok;
         std::vector<FilteredDist> draft_dists;
+        std::vector<KvPageCopy> cow_copies;
+        if (!kv_ensure_writable(slot, sm.pos, sm.pos + B, cow_copies, sm.pending_restore_gs)) {
+            kv_finish_cow_copies(cow_copies);
+            return -1;
+        }
 
         if (!stochastic) {
             // Prepare any pending MTP KV refresh from previous step
@@ -3939,15 +4492,27 @@ public:
             ti[0] = sm.last_tok;
             for (uint32_t i = 0; i < B; ++i) { si[i] = (int32_t)slot; pi[i] = sm.pos + i; }
             for (uint32_t d = 0; d < K; ++d) pi[16u + d] = sm.mtp_pos + d;
+            uint32_t rel_src_pg = KV_INVALID_PG;
 
             // 1 SINGLE COMMAND BUFFER: pending restore + pending GDN commit + pending MTP refresh + K chained MTP drafts + Target verify!
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
+            bool need_bar = false;
             if (sm.pending_restore_gs >= 0) {
-                enc_restore_prefix_from_snap(slot, sm.pending_restore_gs, sm.pending_restore_pos, sm.pending_restore_df_len);
-                mm_enc_barrier(ctx_);
+                enc_restore_prefix_from_snap(slot, sm.pending_restore_gs, sm.pending_restore_pos, sm.pending_restore_df_len,
+                                             sm.pending_restore_fa_src_pg, sm.pending_restore_fa_dst_pg, sm.pending_restore_fa_rem);
+                rel_src_pg = sm.pending_restore_fa_src_pg;
+                sm.pending_restore_fa_src_pg = KV_INVALID_PG;
+                sm.pending_restore_fa_dst_pg = KV_INVALID_PG;
+                sm.pending_restore_fa_rem = 0u;
                 sm.pending_restore_gs = -1;
+                need_bar = true;
             }
+            if (!cow_copies.empty()) {
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                need_bar = true;
+            }
+            if (need_bar) mm_enc_barrier(ctx_);
             if (sm.pending_gdn_commit > 0) {
                 enc_gdn_commit_prefix(slot, sm.pending_gdn_commit, sm.pending_gdn_row_off);
                 sm.pending_gdn_commit = 0;
@@ -3963,12 +4528,21 @@ public:
                              sc_pos_ids.gpu_addr + (uint64_t)(16u + d) * 4ull, true, d + 1u);
                 cur_h = sc_mtp_h.gpu_addr;
             }
-            enc_forward_32layers(B, B, slot, sm.pos, false, in_mask, out_mask, true, true, 0, B);
+            enc_forward_32layers(B, B, slot, sm.pos, false, in_mask, out_mask, true, true, 0, B,
+                                 false, nullptr, 0u, nullptr, 0u, 0u, 0u, false, 0u, -1, 0u, 0u, false, 0ull, has_rope_off);
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
+            if (rel_src_pg != KV_INVALID_PG) kv_release_one(rel_src_pg);
+            kv_finish_cow_copies(cow_copies);
             for (uint32_t i = 0; i < B; ++i) draft_toks[i] = ti[i];
         } else {
             flush_slot_pending(slot);
+            if (!cow_copies.empty()) {
+                mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+                kv_finish_cow_copies(cow_copies);
+            }
             draft_dists.resize(K);
             uint64_t cur_h = slot_h_last[slot].gpu_addr;
             for (uint32_t d = 0; d < K; ++d) {
@@ -3987,7 +4561,8 @@ public:
             uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
             for (uint32_t i = 0; i < B; ++i) { ti[i] = draft_toks[i]; si[i] = (int32_t)slot; pi[i] = sm.pos + i; }
             mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
-            enc_forward_32layers(B, B, slot, sm.pos, false, in_mask, out_mask, true, true, 0, B);
+            enc_forward_32layers(B, B, slot, sm.pos, false, in_mask, out_mask, true, true, 0, B,
+                                 false, nullptr, 0u, nullptr, 0u, 0u, 0u, false, 0u, -1, 0u, 0u, false, 0ull, has_rope_off);
             mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
         }
 
@@ -4045,6 +4620,10 @@ public:
         ensure_worker_qos();
         if (n_slots <= 0 || n_slots > (int32_t)MAX_SLOTS) return -1;
         uint32_t B_streams = (uint32_t)n_slots;
+        bool any_rope_off = false;
+        for (uint32_t i = 0; i < B_streams; ++i) {
+            if (slots_[slot_list[i]].rope_pos_offset != 0) { any_rope_off = true; break; }
+        }
 
         // 1. Move 37 R10: Batched Lossless DFlash across c2..c64 (c64 64x2 in B=128, c32 32x4 in B=128, c16 16x6..8!)
         uint32_t max_df_streams = c64_spec_ ? 64u : 32u;
@@ -4205,9 +4784,22 @@ public:
             std::memcpy(sc_tok_ids.cpu_ptr, block_toks, B_tot * sizeof(int32_t));
             uint64_t out_mask = ~in_mask;
 
+            std::vector<KvPageCopy> cow_copies;
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                if (!kv_ensure_writable(s, starts[i], starts[i] + best_kr[i] + 1u, cow_copies)) {
+                    kv_finish_cow_copies(cow_copies);
+                    return -1;
+                }
+            }
+
             auto tv0 = std::chrono::steady_clock::now();
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
+            if (!cow_copies.empty()) {
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                mm_enc_barrier(ctx_);
+            }
             uint32_t batch_topk = 0u;
             bool batch_topk_ok = (gpu_topk_mode_ >= 1);
             for (uint32_t i = 0; i < B_streams && batch_topk_ok; ++i) {
@@ -4218,9 +4810,11 @@ public:
                 }
             }
             if (!batch_topk_ok) batch_topk = 0u;
-            enc_forward_32layers(B_tot, 1u, 0, 0, false, in_mask, out_mask, true, true, 0, B_tot, true, &vlay, 0u, nullptr, 0u, 0u, batch_topk);
+            enc_forward_32layers(B_tot, 1u, 0, 0, false, in_mask, out_mask, true, true, 0, B_tot, true, &vlay, 0u, nullptr, 0u, 0u, batch_topk,
+                                 false, 0u, -1, 0u, 0u, false, 0ull, any_rope_off);
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
+            kv_finish_cow_copies(cow_copies);
             double v_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             if (v_ms > 2.0 && v_ms < 200.0) {
                 if (!t_b_ver_scaled) {
@@ -4390,8 +4984,21 @@ public:
             }
             uint64_t out_mask = ~in_mask;
 
+            std::vector<KvPageCopy> cow_copies;
+            for (uint32_t i = 0; i < B_streams; ++i) {
+                uint32_t s = (uint32_t)slot_list[i];
+                if (!kv_ensure_writable(s, starts[i], starts[i] + BS, cow_copies)) {
+                    kv_finish_cow_copies(cow_copies);
+                    return -1;
+                }
+            }
+
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
+            if (!cow_copies.empty()) {
+                for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+                mm_enc_barrier(ctx_);
+            }
             for (uint32_t i = 0; i < B_streams; ++i) {
                 uint32_t s = (uint32_t)slot_list[i];
                 if (slots_[s].pending_gdn_commit > 0) {
@@ -4413,9 +5020,11 @@ public:
                              sc_mtp_btoks.gpu_addr + (uint64_t)((d + 1u) * B_streams) * 4ull);
                 cur_h = sc_mtp_h.gpu_addr;
             }
-            enc_forward_32layers(B_tot, BS, 0, 0, false, in_mask, out_mask, true, true, 0, B_tot);
+            enc_forward_32layers(B_tot, BS, 0, 0, false, in_mask, out_mask, true, true, 0, B_tot,
+                                 false, nullptr, 0u, nullptr, 0u, 0u, 0u, false, 0u, -1, 0u, 0u, false, 0ull, any_rope_off);
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
+            kv_finish_cow_copies(cow_copies);
 
             const int32_t* targ = (const int32_t*)sc_argmax_out.cpu_ptr;
             for (uint32_t i = 0; i < B_streams; ++i) {
@@ -4473,6 +5082,15 @@ public:
                 flush_slot_pending(s);
             }
         }
+        std::vector<KvPageCopy> cow_copies;
+        for (uint32_t i = 0; i < B_streams; ++i) {
+            uint32_t s = (uint32_t)slot_list[i];
+            if (slots_[s].pos >= max_ctx_) { kv_finish_cow_copies(cow_copies); return -1; }
+            if (!kv_ensure_writable(s, slots_[s].pos, slots_[s].pos + 1u, cow_copies, slots_[s].pending_restore_gs)) {
+                kv_finish_cow_copies(cow_copies);
+                return -1;
+            }
+        }
         int32_t* ti  = (int32_t*)sc_tok_ids.cpu_ptr;
         int32_t* si  = (int32_t*)sc_slot_ids.cpu_ptr;
         uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
@@ -4493,20 +5111,33 @@ public:
             }
         }
         if (!ar_topk_ok) ar_topk = 0u;
+        std::vector<uint32_t> rel_after_cb;
         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
         bool any_rest = false;
         for (uint32_t i = 0; i < B_streams; ++i) {
             uint32_t s = (uint32_t)slot_list[i];
             if (slots_[s].pending_restore_gs >= 0) {
-                enc_restore_prefix_from_snap(s, slots_[s].pending_restore_gs, slots_[s].pending_restore_pos, slots_[s].pending_restore_df_len);
+                enc_restore_prefix_from_snap(s, slots_[s].pending_restore_gs, slots_[s].pending_restore_pos, slots_[s].pending_restore_df_len,
+                                             slots_[s].pending_restore_fa_src_pg, slots_[s].pending_restore_fa_dst_pg, slots_[s].pending_restore_fa_rem);
+                if (slots_[s].pending_restore_fa_src_pg != KV_INVALID_PG) rel_after_cb.push_back(slots_[s].pending_restore_fa_src_pg);
+                slots_[s].pending_restore_fa_src_pg = KV_INVALID_PG;
+                slots_[s].pending_restore_fa_dst_pg = KV_INVALID_PG;
+                slots_[s].pending_restore_fa_rem = 0u;
                 slots_[s].pending_restore_gs = -1;
                 any_rest = true;
             }
         }
+        if (!cow_copies.empty()) {
+            for (const auto& c : cow_copies) enc_copy_kv_page_prefix(c.src_pg, c.dst_pg, c.n_tok);
+            any_rest = true;
+        }
         if (any_rest) mm_enc_barrier(ctx_);
         enc_gdn_commit_ragged(slot_list, B_streams);
-        enc_forward_32layers(B_streams, 1, 0, 0, false, buf_mask, buf_mask, false, true, 0, B_streams, false, nullptr, 0u, nullptr, 0u, 0u, ar_topk);
+        enc_forward_32layers(B_streams, 1, 0, 0, false, buf_mask, buf_mask, false, true, 0, B_streams, false,
+                             nullptr, 0u, nullptr, 0u, 0u, ar_topk, false, 0u, -1, 0u, 0u, false, 0ull, any_rope_off);
         mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+        for (uint32_t pg : rel_after_cb) kv_release_one(pg);
+        kv_finish_cow_copies(cow_copies);
         auto sample_one = [&](uint32_t i) {
             uint32_t s = (uint32_t)slot_list[i];
             slots_[s].pos += 1; slots_[s].mtp_primed = false;
@@ -4536,6 +5167,9 @@ public:
 
     void debug_prefill_trace(const int32_t* toks, uint32_t n_toks) {
         slot_reset(0);
+        slots_[0].active = true;
+        std::vector<KvPageCopy> cow_copies;
+        if (!kv_ensure_writable(0, 0, n_toks, cow_copies)) return;
         int32_t* ti = (int32_t*)sc_tok_ids.cpu_ptr;
         int32_t* si = (int32_t*)sc_slot_ids.cpu_ptr;
         uint32_t* pi = (uint32_t*)sc_pos_ids.cpu_ptr;
@@ -4543,6 +5177,7 @@ public:
         mm_cmd_begin(ctx_); mm_enc_begin(ctx_);
         enc_forward_32layers(n_toks, n_toks, 0, 0, (n_toks > 1), 0ull, 0ull, false, true, n_toks - 1, 1, false, nullptr, 0u, nullptr, 0u, 0u, 0u, true);
         mm_enc_end(ctx_); mm_cmd_submit_and_wait(ctx_, nullptr);
+        kv_finish_cow_copies(cow_copies);
         const float* lg = (const float*)sc_logits.cpu_ptr;
         std::vector<std::pair<float, int>> top;
         for (int v = 0; v < (int)Mimo9BConfig::VOCAB_SIZE; ++v) {

@@ -38,7 +38,7 @@ TOK_THINK_CLOSE = 248069
 
 class Mimo9BMetalLib:
     def __init__(self, dylib_path: str, model_dir: str, shader_path: str,
-                 dflash_dir: str = "", max_ctx: int = 32768):
+                 dflash_dir: str = "", max_ctx: int = 262144):
         self.lib = ctypes.CDLL(dylib_path)
 
         self.lib.mimo9b_create.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
@@ -571,7 +571,7 @@ def main():
     p.add_argument("--port", type=int, default=int(os.environ.get("PORT") or os.environ.get("MIMO9B_PORT") or 8117), help="Bind port")
     p.add_argument("--model-dir", default=default_model, help="Path to target model weights directory")
     p.add_argument("--dflash-dir", "--draft-dir", dest="dflash_dir", default=default_draft, help="Path to DFlash drafter weights directory (optional)")
-    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX") or os.environ.get("MIMO9B_MAX_CTX") or 32768), help="Maximum context length")
+    p.add_argument("--max-ctx", type=int, default=int(os.environ.get("MAX_CTX") or os.environ.get("MIMO9B_MAX_CTX") or 262144), help="Maximum context length")
     p.add_argument("--model-name", default=os.environ.get("MODEL_NAME") or os.environ.get("MIMO9B_MODEL_NAME") or "mimo-v2.6-distill-qwen-9b", help="Served model ID")
     p.add_argument("--max-tree-br", type=int, default=None, help="Override MIMO9B_MAX_TREE_BR Caterpillar tree branching (1..4)")
     p.add_argument("--df-prune-v", type=int, default=None, help="Override MIMO9B_DF_PRUNE_V draft vocab prune size")

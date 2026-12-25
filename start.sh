@@ -9,7 +9,7 @@ cd "$DIR"
 
 HOST="${HOST:-${MIMO9B_HOST:-0.0.0.0}}"
 PORT="${PORT:-${MIMO9B_PORT:-8117}}"
-MAX_CTX="${MAX_CTX:-${MIMO9B_MAX_CTX:-32768}}"
+MAX_CTX="${MAX_CTX:-${MIMO9B_MAX_CTX:-262144}}"
 MODEL_NAME="${MODEL_NAME:-${MIMO9B_MODEL_NAME:-mimo-v2.6-distill-qwen-9b}}"
 
 MODEL_DIR="${MODEL_DIR:-${MIMO9B_MODEL_DIR:-$HOME/models/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit}}"

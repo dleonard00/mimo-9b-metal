@@ -11,6 +11,7 @@
 // ============================================================================
 #include "engine.hpp"
 #include "bpe_detok.hpp"
+#include "mm_sidecar_client.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -131,16 +132,20 @@ public:
         std::mutex mu;
     };
     static constexpr size_t CACHE_CAP = 64;
+    static constexpr size_t MAX_CACHE_BODY_BYTES = 256ull * 1024;      // Never cache >256 KiB bodies (prevents 262K prompt RAM bloat!)
+    static constexpr size_t MAX_CACHE_TOTAL_BYTES = 32ull * 1024 * 1024; // Hard 32 MiB cap on exact-body cache
     struct CacheEntry {
         std::string key;
         ParsedPrompt val;
         uint64_t lru = 0;
+        size_t bytes = 0;
     };
 
     std::vector<std::unique_ptr<Worker>> workers_;
     std::atomic<uint32_t> rr_{0};
     std::mutex cache_mu_;
     std::vector<CacheEntry> cache_;
+    size_t cache_bytes_ = 0;
     uint64_t cache_tick_ = 0;
 
     ~TokenizerClient() { stop(); }
@@ -244,11 +249,13 @@ public:
 
     ParsedPrompt parse_and_tokenize(const std::string& raw_body, const char* endpoint) {
         // Move 37 R10: O(1) C++ Exact-Body LRU Cache (~0.01 ms on exact repeat, 0 Python pipe hops!)
+        // Bounded to bodies <= 256 KiB and <= 32 MiB total so 262K prompts never bloat RSS.
+        bool cacheable = (raw_body.size() <= MAX_CACHE_BODY_BYTES);
         std::string ckey;
-        ckey.reserve(raw_body.size() + 16);
-        ckey.append(endpoint).push_back('|');
-        ckey.append(raw_body);
-        {
+        if (cacheable) {
+            ckey.reserve(raw_body.size() + 16);
+            ckey.append(endpoint).push_back('|');
+            ckey.append(raw_body);
             std::lock_guard<std::mutex> clk(cache_mu_);
             for (auto& ce : cache_) {
                 if (ce.key.size() == ckey.size() && ce.key == ckey) {
@@ -379,16 +386,18 @@ public:
             }
         }
         res.ok = !res.ids.empty();
-        if (res.ok) {
-            std::lock_guard<std::mutex> clk(cache_mu_);
-            if (cache_.size() < CACHE_CAP) {
-                cache_.push_back({std::move(ckey), res, ++cache_tick_});
-            } else {
-                auto vic = std::min_element(cache_.begin(), cache_.end(),
-                                            [](const CacheEntry& a, const CacheEntry& b) { return a.lru < b.lru; });
-                vic->key = std::move(ckey);
-                vic->val = res;
-                vic->lru = ++cache_tick_;
+        if (res.ok && cacheable) {
+            size_t entry_b = ckey.size() + res.ids.size() * sizeof(int32_t) + 256u;
+            if (entry_b <= MAX_CACHE_TOTAL_BYTES / 4u) {
+                std::lock_guard<std::mutex> clk(cache_mu_);
+                while (!cache_.empty() && (cache_.size() >= CACHE_CAP || cache_bytes_ + entry_b > MAX_CACHE_TOTAL_BYTES)) {
+                    auto vic = std::min_element(cache_.begin(), cache_.end(),
+                                                [](const CacheEntry& a, const CacheEntry& b) { return a.lru < b.lru; });
+                    cache_bytes_ = (cache_bytes_ >= vic->bytes) ? (cache_bytes_ - vic->bytes) : 0u;
+                    cache_.erase(vic);
+                }
+                cache_bytes_ += entry_b;
+                cache_.push_back({std::move(ckey), res, ++cache_tick_, entry_b});
             }
         }
         return res;
@@ -461,6 +470,13 @@ struct StreamEvent {
 
 struct GenRequest {
     std::vector<int32_t> prompt_ids;
+    bool is_multimodal = false;
+    std::vector<int32_t>  mm_positions;
+    std::vector<uint16_t> mm_embeds_bf16;
+    bool has_position_ids_3d = false;
+    std::vector<int32_t>  position_ids_3d;
+    int32_t mrope_delta = 0;
+
     int max_tokens = 2048;
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -485,6 +501,16 @@ struct GenRequest {
     bool pop_event(StreamEvent& out) {
         std::unique_lock<std::mutex> lk(q_mu);
         q_cv.wait(lk, [&]() { return !q.empty(); });
+        out = q.front();
+        q.pop_front();
+        return true;
+    }
+
+    bool pop_event_timeout(StreamEvent& out, int timeout_ms) {
+        std::unique_lock<std::mutex> lk(q_mu);
+        if (!q_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() { return !q.empty(); })) {
+            return false;
+        }
         out = q.front();
         q.pop_front();
         return true;
@@ -515,10 +541,12 @@ public:
     std::thread worker_thread;
 
     std::atomic<uint64_t> st_cycles{0}, st_proposed{0}, st_accepted{0}, st_emitted{0};
+    std::atomic<uint32_t> st_kv_free_pages{0};
 
     void start(Mimo9BEngine* e, uint32_t slots) {
         eng = e;
         max_slots = std::min(slots, (uint32_t)Mimo9BEngine::MAX_SLOTS);
+        st_kv_free_pages.store(eng->kv_free_page_count(), std::memory_order_relaxed);
         free_slots.clear();
         for (uint32_t i = 0; i < max_slots; ++i) free_slots.push_back(i);
         worker_thread = std::thread([this]() { run(); });
@@ -544,6 +572,7 @@ public:
         st_proposed.store(st.proposed, std::memory_order_relaxed);
         st_accepted.store(st.accepted, std::memory_order_relaxed);
         st_emitted.store(st.emitted, std::memory_order_relaxed);
+        st_kv_free_pages.store(eng->kv_free_page_count(), std::memory_order_relaxed);
     }
 
     bool handle_tokens(ActiveSlot& sl, const int32_t* toks, int n) {
@@ -656,7 +685,7 @@ public:
             }
             if (to_admit.empty()) continue;
 
-            // Partition into cold short prompts (multi-chunk batched prefill <= max_bat_toks) vs long/prefix-hit (serial)
+            // Partition into cold short prompts (multi-chunk batched prefill <= max_bat_toks) vs long/prefix-hit/multimodal (serial)
             std::vector<std::vector<std::shared_ptr<GenRequest>>> batch_groups;
             std::vector<std::shared_ptr<GenRequest>> cur_batch, serial_reqs;
             uint32_t max_bat_toks = (eng->c64_spec_ == 0u && to_admit.size() > 32u)
@@ -671,7 +700,7 @@ public:
                     req->push_event(done);
                     continue;
                 }
-                if (plen <= 256u && !eng->has_prefix_hit(req->prompt_ids.data(), plen)) {
+                if (!req->is_multimodal && plen <= 256u && !eng->has_prefix_hit(req->prompt_ids.data(), plen)) {
                     if (!cur_batch.empty() && (batch_tok_sum + plen > max_bat_toks ||
                                                cur_batch.size() >= Mimo9BEngine::MAX_SLOTS)) {
                         batch_groups.push_back(std::move(cur_batch));
@@ -686,12 +715,34 @@ public:
             }
             if (!cur_batch.empty()) batch_groups.push_back(std::move(cur_batch));
 
-            for (auto& batch_reqs : batch_groups) {
+            bool deferred_kv = false;
+            auto defer_back = [&](std::shared_ptr<GenRequest> r) {
+                std::lock_guard<std::mutex> lk(pend_mu);
+                pending.push_front(std::move(r));
+                deferred_kv = true;
+            };
+
+            for (size_t bg_i = 0; bg_i < batch_groups.size(); ++bg_i) {
+                auto& batch_reqs = batch_groups[bg_i];
                 if (batch_reqs.size() == 1u) {
                     serial_reqs.insert(serial_reqs.begin(), std::move(batch_reqs[0]));
                     continue;
                 }
                 uint32_t nb = (uint32_t)batch_reqs.size();
+                uint32_t need_pg = 0u;
+                for (uint32_t i = 0; i < nb; ++i) {
+                    uint32_t nt = (uint32_t)batch_reqs[i]->prompt_ids.size();
+                    need_pg += ((nt + Mimo9BEngine::KV_PAGE_SIZE - 1u) >> Mimo9BEngine::KV_PAGE_SHIFT) + 1u;
+                }
+                if (!active.empty() && eng->available_kv_pages() < need_pg) {
+                    for (int k = (int)nb - 1; k >= 0; --k) defer_back(std::move(batch_reqs[(size_t)k]));
+                    for (size_t bj = bg_i + 1u; bj < batch_groups.size(); ++bj) {
+                        for (int k = (int)batch_groups[bj].size() - 1; k >= 0; --k) defer_back(std::move(batch_groups[bj][(size_t)k]));
+                    }
+                    for (int k = (int)serial_reqs.size() - 1; k >= 0; --k) defer_back(std::move(serial_reqs[(size_t)k]));
+                    serial_reqs.clear();
+                    break;
+                }
                 uint32_t sids_b[Mimo9BEngine::MAX_SLOTS];
                 const int32_t* toks_b[Mimo9BEngine::MAX_SLOTS];
                 uint32_t ntoks_b[Mimo9BEngine::MAX_SLOTS];
@@ -741,18 +792,41 @@ public:
                 }
             }
 
-            for (auto& req : serial_reqs) {
+            for (size_t si_r = 0; si_r < serial_reqs.size(); ++si_r) {
+                auto& req = serial_reqs[si_r];
+                uint32_t plen = (uint32_t)req->prompt_ids.size();
+                uint32_t need_pg = ((plen + Mimo9BEngine::KV_PAGE_SIZE - 1u) >> Mimo9BEngine::KV_PAGE_SHIFT) + 2u;
+                if (!active.empty() && eng->available_kv_pages() < need_pg) {
+                    for (int k = (int)serial_reqs.size() - 1; k >= (int)si_r; --k) {
+                        defer_back(std::move(serial_reqs[(size_t)k]));
+                    }
+                    break;
+                }
                 uint32_t sid = free_slots.front();
                 free_slots.erase(free_slots.begin());
-                uint32_t plen = (uint32_t)req->prompt_ids.size();
                 uint32_t cached = 0;
                 double pf_ms = 0.0;
                 int32_t first_tok = 0;
-                int rc = eng->slot_prefill(
-                    sid, req->prompt_ids.data(), plen,
-                    req->temperature, req->top_k, req->top_p, req->seed,
-                    &cached, &pf_ms, &first_tok
-                );
+                int rc = 0;
+                if (req->is_multimodal) {
+                    rc = eng->slot_prefill_embeds(
+                        sid, req->prompt_ids.data(), plen,
+                        req->mm_positions.data(), req->mm_embeds_bf16.data(), (uint32_t)req->mm_positions.size(),
+                        req->has_position_ids_3d ? req->position_ids_3d.data() : nullptr,
+                        req->mrope_delta,
+                        req->temperature, req->top_k, req->top_p, req->seed,
+                        &cached, &pf_ms, &first_tok
+                    );
+                    req->mm_embeds_bf16.clear(); req->mm_embeds_bf16.shrink_to_fit();
+                    req->position_ids_3d.clear(); req->position_ids_3d.shrink_to_fit();
+                    req->mm_positions.clear(); req->mm_positions.shrink_to_fit();
+                } else {
+                    rc = eng->slot_prefill(
+                        sid, req->prompt_ids.data(), plen,
+                        req->temperature, req->top_k, req->top_p, req->seed,
+                        &cached, &pf_ms, &first_tok
+                    );
+                }
                 if (rc != 0) {
                     StreamEvent done;
                     done.type = StreamEvent::DONE;
@@ -767,7 +841,7 @@ public:
                 sl.prompt_tokens = plen;
                 sl.cached_tokens = cached;
                 bool done_now = handle_tokens(sl, &first_tok, 1);
-                if (plen >= 128u && cached < plen) {
+                if (!req->is_multimodal && plen >= 128u && cached < plen) {
                     eng->slot_save_prefix(sid);
                 }
                 sync_stats();
@@ -778,6 +852,7 @@ public:
                     active[sid] = std::move(sl);
                 }
             }
+            if (deferred_kv) break;
         }
     }
 
@@ -864,6 +939,7 @@ struct ServerCtx {
     NativeEngineWorker* worker = nullptr;
     BpeDetokenizer* detok = nullptr;
     TokenizerClient* tok_client = nullptr;
+    mm_sidecar::Client* mm_client = nullptr;
     std::string model_name = "mimo-v2.6-distill-qwen-9b";
 };
 
@@ -919,21 +995,26 @@ static bool send_chunk_end(int fd) {
     return send_all(fd, "0\r\n\r\n", 5);
 }
 
+static constexpr size_t MAX_HTTP_HEADER_BYTES = 1ull * 1024 * 1024;
+static constexpr size_t MAX_HTTP_BODY_BYTES   = 256ull * 1024 * 1024; // 256 MiB (supports 10+ large images & 262K prompts)
+
 struct HttpRequest {
     std::string method;
     std::string path;
     std::string body;
     bool keep_alive = true;
+    bool payload_too_large = false;
 };
 
 static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
+    req.payload_too_large = false;
     size_t hdr_end = std::string::npos;
-    char tmp[8192];
+    std::vector<char> tmp(65536);
     while ((hdr_end = buf.find("\r\n\r\n")) == std::string::npos) {
-        ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
         if (r <= 0) return false;
-        buf.append(tmp, (size_t)r);
-        if (buf.size() > 64 * 1024 * 1024) return false;
+        buf.append(tmp.data(), (size_t)r);
+        if (buf.size() > MAX_HTTP_HEADER_BYTES) return false;
     }
     std::string hdrs = buf.substr(0, hdr_end);
     buf.erase(0, hdr_end + 4);
@@ -982,34 +1063,46 @@ static bool read_http_request(int fd, std::string& buf, HttpRequest& req) {
         while (true) {
             size_t crlf = std::string::npos;
             while ((crlf = buf.find("\r\n")) == std::string::npos) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
+                if (buf.size() > MAX_HTTP_HEADER_BYTES) return false;
             }
             size_t csz = (size_t)std::strtoull(buf.substr(0, crlf).c_str(), nullptr, 16);
             buf.erase(0, crlf + 2);
+            if (csz > MAX_HTTP_BODY_BYTES || req.body.size() + csz > MAX_HTTP_BODY_BYTES) {
+                req.payload_too_large = true;
+                req.keep_alive = false;
+                return true;
+            }
             if (csz == 0) {
                 while (buf.size() < 2) {
-                    ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                    ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                     if (r <= 0) return false;
-                    buf.append(tmp, (size_t)r);
+                    buf.append(tmp.data(), (size_t)r);
                 }
                 buf.erase(0, 2);
                 break;
             }
             while (buf.size() < csz + 2) {
-                ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+                ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
                 if (r <= 0) return false;
-                buf.append(tmp, (size_t)r);
+                buf.append(tmp.data(), (size_t)r);
             }
             req.body.append(buf, 0, csz);
             buf.erase(0, csz + 2);
         }
     } else if (content_length > 0) {
+        if (content_length > MAX_HTTP_BODY_BYTES) {
+            req.payload_too_large = true;
+            req.keep_alive = false;
+            return true;
+        }
+        if (buf.capacity() < content_length) buf.reserve(content_length);
         while (buf.size() < content_length) {
-            ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+            ssize_t r = ::recv(fd, tmp.data(), tmp.size(), 0);
             if (r <= 0) return false;
-            buf.append(tmp, (size_t)r);
+            buf.append(tmp.data(), (size_t)r);
         }
         req.body.assign(buf, 0, content_length);
         buf.erase(0, content_length);
@@ -1022,24 +1115,30 @@ static std::string make_health_json(ServerCtx* sc, bool include_status) {
     uint64_t prop = sc->worker->st_proposed.load(std::memory_order_relaxed);
     uint64_t acc  = sc->worker->st_accepted.load(std::memory_order_relaxed);
     uint64_t emit = sc->worker->st_emitted.load(std::memory_order_relaxed);
+    uint32_t kv_free = sc->worker->st_kv_free_pages.load(std::memory_order_relaxed);
+    uint32_t kv_tot  = sc->eng->kv_total_pages();
+    uint32_t mctx    = sc->eng->max_ctx();
+    bool mm_run      = (sc->mm_client && sc->mm_client->is_running());
     double mean_em = cyc ? ((double)emit / (double)cyc) : 0.0;
     double acc_pct = prop ? (100.0 * (double)acc / (double)prop) : 0.0;
-    char buf[512];
+    char buf[768];
     if (include_status) {
         snprintf(buf, sizeof(buf),
-            "{\"status\":\"ok\",\"engine\":\"mimo-9b-metal\",\"slots\":%u,"
+            "{\"status\":\"ok\",\"engine\":\"mimo-9b-metal\",\"slots\":%u,\"max_ctx\":%u,"
+            "\"kv_pool_pages\":%u,\"kv_free_pages\":%u,\"mm_sidecar_running\":%s,"
             "\"spec\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            sc->worker->max_slots,
+            sc->worker->max_slots, mctx, kv_tot, kv_free, mm_run ? "true" : "false",
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
     } else {
         snprintf(buf, sizeof(buf),
-            "{\"engine\":\"mimo-9b-metal\",\"slots\":%u,"
+            "{\"engine\":\"mimo-9b-metal\",\"slots\":%u,\"max_ctx\":%u,"
+            "\"kv_pool_pages\":%u,\"kv_free_pages\":%u,\"mm_sidecar_running\":%s,"
             "\"spec\":{\"cycles\":%llu,\"proposed\":%llu,\"accepted\":%llu,\"emitted\":%llu,"
             "\"mean_emit\":%.3f,\"accept_pct\":%.2f}}",
-            sc->worker->max_slots,
+            sc->worker->max_slots, mctx, kv_tot, kv_free, mm_run ? "true" : "false",
             (unsigned long long)cyc, (unsigned long long)prop,
             (unsigned long long)acc, (unsigned long long)emit,
             mean_em, acc_pct);
@@ -1467,20 +1566,86 @@ struct ToolStreamFilter {
     }
 };
 
+static bool populate_from_mm(
+    ServerCtx* sc, const std::string& raw_body, const char* endpoint,
+    ParsedPrompt& pp, const std::shared_ptr<GenRequest>& greq, std::string& err_out
+) {
+    if (!sc->mm_client) {
+        err_out = "multimodal sidecar client not initialized";
+        return false;
+    }
+    mm_sidecar::MMResult mm = sc->mm_client->encode_raw_request(raw_body, endpoint);
+    if (!mm.ok) {
+        err_out = mm.error.empty() ? "multimodal encode failed" : mm.error;
+        return false;
+    }
+    if (mm.hidden_size != Mimo9BConfig::H || mm.input_ids.empty() || mm.input_ids.size() != mm.seq_len) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "multimodal hidden_size/seq_len mismatch (H=%u, seq=%u)", mm.hidden_size, mm.seq_len);
+        err_out = buf;
+        return false;
+    }
+    pp.ok = true;
+    pp.ids = std::move(mm.input_ids);
+    pp.in_thinking = mm.parsed.in_thinking;
+    pp.stream = mm.parsed.stream;
+    pp.max_tokens = std::max(1, mm.parsed.max_tokens);
+    pp.temperature = mm.parsed.temperature;
+    pp.top_p = mm.parsed.top_p;
+    pp.top_k = mm.parsed.top_k;
+    pp.req_model = std::move(mm.parsed.model);
+    pp.stop_strings = std::move(mm.parsed.stop_strings);
+    pp.has_explicit_seed = mm.parsed.has_seed;
+    pp.seed = mm.parsed.has_seed ? mm.parsed.seed
+            : (pp.temperature > 1e-6f
+                ? ((uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count() & 0xFFFFFFFFFFFFull)
+                : 42ull);
+    if (mm.num_mm_tokens > 0u) {
+        greq->is_multimodal = true;
+        greq->mm_positions = std::move(mm.mm_positions);
+        greq->mm_embeds_bf16 = std::move(mm.mm_embeds_bf16);
+        greq->has_position_ids_3d = mm.has_position_ids_3d;
+        greq->position_ids_3d = std::move(mm.position_ids_3d);
+        greq->mrope_delta = mm.mrope_delta;
+    }
+    return true;
+}
+
 static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, TokGuard* accept_tg) {
     ParsedPrompt pp;
+    auto greq = std::make_shared<GenRequest>();
     std::unique_ptr<TokGuard> local_tg;
     TokGuard* tg = (accept_tg && accept_tg->active) ? accept_tg : nullptr;
     if (!tg) { local_tg = std::make_unique<TokGuard>(sc->worker->inflight_tok); tg = local_tg.get(); }
-    pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
-    if (!pp.ok) {
+    if (mm_sidecar::has_multimodal_content(req.body)) {
         tg->release();
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        std::string mm_err;
+        if (!populate_from_mm(sc, req.body, "/v1/chat/completions", pp, greq, mm_err)) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"error\":{\"message\":\"" + json_escape(mm_err) + "\",\"type\":\"invalid_request_error\"}}",
+                req.keep_alive);
+        }
+    } else {
+        pp = sc->tok_client->parse_and_tokenize(req.body, "openai");
+        if (!pp.ok) {
+            tg->release();
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        }
     }
 
-    auto greq = std::make_shared<GenRequest>();
+    uint32_t max_ctx = sc->eng->max_ctx();
+    uint32_t plen = (uint32_t)pp.ids.size();
+    if (plen == 0u || plen >= max_ctx) {
+        tg->release();
+        char ebuf[320];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"This model's maximum context length is %u tokens. However, your messages resulted in %u tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            max_ctx, plen);
+        return send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
+    }
+
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::max(1, std::min<int>(pp.max_tokens, (int)(max_ctx - plen)));
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1505,7 +1670,11 @@ static bool handle_openai_chat(int fd, ServerCtx* sc, const HttpRequest& req, To
         bool first_delta = true;
         ToolStreamFilter tool_filter;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_timeout(ev, 5000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1680,9 +1849,20 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
         return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
     }
 
+    uint32_t max_ctx = sc->eng->max_ctx();
+    uint32_t plen = (uint32_t)pp.ids.size();
+    if (plen == 0u || plen >= max_ctx) {
+        tg->release();
+        char ebuf[320];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"error\":{\"message\":\"This model's maximum context length is %u tokens. However, your prompt resulted in %u tokens.\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+            max_ctx, plen);
+        return send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
+    }
+
     auto greq = std::make_shared<GenRequest>();
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::max(1, std::min<int>(pp.max_tokens, (int)(max_ctx - plen)));
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1704,7 +1884,11 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
     if (pp.stream) {
         if (!send_sse_headers(fd, req.keep_alive)) { greq->cancelled.store(true); return false; }
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_timeout(ev, 5000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string delta;
@@ -1804,18 +1988,39 @@ static bool handle_openai_completions(int fd, ServerCtx* sc, const HttpRequest& 
 
 static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& req, TokGuard* accept_tg) {
     ParsedPrompt pp;
+    auto greq = std::make_shared<GenRequest>();
     std::unique_ptr<TokGuard> local_tg;
     TokGuard* tg = (accept_tg && accept_tg->active) ? accept_tg : nullptr;
     if (!tg) { local_tg = std::make_unique<TokGuard>(sc->worker->inflight_tok); tg = local_tg.get(); }
-    pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
-    if (!pp.ok) {
+    if (mm_sidecar::has_multimodal_content(req.body)) {
         tg->release();
-        return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        std::string mm_err;
+        if (!populate_from_mm(sc, req.body, "/v1/messages", pp, greq, mm_err)) {
+            return send_http_json(fd, 400, "Bad Request",
+                "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" + json_escape(mm_err) + "\"}}",
+                req.keep_alive);
+        }
+    } else {
+        pp = sc->tok_client->parse_and_tokenize(req.body, "anthropic");
+        if (!pp.ok) {
+            tg->release();
+            return send_http_json(fd, 400, "Bad Request", "{\"error\":\"" + json_escape(pp.error) + "\"}", req.keep_alive);
+        }
     }
 
-    auto greq = std::make_shared<GenRequest>();
+    uint32_t max_ctx = sc->eng->max_ctx();
+    uint32_t plen = (uint32_t)pp.ids.size();
+    if (plen == 0u || plen >= max_ctx) {
+        tg->release();
+        char ebuf[320];
+        snprintf(ebuf, sizeof(ebuf),
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: %u tokens > %u maximum\"}}",
+            plen, max_ctx);
+        return send_http_json(fd, 400, "Bad Request", std::string(ebuf), req.keep_alive);
+    }
+
     greq->prompt_ids = std::move(pp.ids);
-    greq->max_tokens = pp.max_tokens;
+    greq->max_tokens = std::max(1, std::min<int>(pp.max_tokens, (int)(max_ctx - plen)));
     greq->temperature = pp.temperature;
     greq->top_p = pp.top_p;
     greq->top_k = pp.top_k;
@@ -1844,7 +2049,11 @@ static bool handle_anthropic_messages(int fd, ServerCtx* sc, const HttpRequest& 
         int cur_btype = -1;
         std::string content_tail;
         StreamEvent ev;
-        while (greq->pop_event(ev)) {
+        while (true) {
+            if (!greq->pop_event_timeout(ev, 5000)) {
+                if (!send_chunk(fd, ": keepalive\n\n")) { greq->cancelled.store(true); return false; }
+                continue;
+            }
             pt = ev.prompt_tokens; ct = ev.cached_tokens; gt = ev.gen_tokens;
             if (ev.type == StreamEvent::TOKENS) {
                 std::string sse_batch;
@@ -1979,6 +2188,13 @@ static void handle_client(int fd, ServerCtx* sc, bool adopted_guard) {
     while (true) {
         HttpRequest req;
         if (!read_http_request(fd, rbuf, req)) break;
+        if (req.payload_too_large) {
+            accept_tg.release();
+            send_http_json(fd, 413, "Payload Too Large",
+                "{\"error\":{\"message\":\"Request body exceeds 256 MiB limit\",\"type\":\"invalid_request_error\"}}",
+                false);
+            break;
+        }
         bool ok = false;
         if (req.method == "GET" && req.path == "/health") {
             accept_tg.release();
@@ -2025,7 +2241,7 @@ int main(int argc, char** argv) {
     std::string model_name = getenv("MIMO9B_MODEL_NAME") ? getenv("MIMO9B_MODEL_NAME") : (getenv("MODEL_NAME") ? getenv("MODEL_NAME") : "mimo-v2.6-distill-qwen-9b");
     std::string host       = getenv("MIMO9B_HOST")       ? getenv("MIMO9B_HOST")       : (getenv("HOST") ? getenv("HOST") : "0.0.0.0");
     int port               = getenv("MIMO9B_PORT")       ? atoi(getenv("MIMO9B_PORT")) : (getenv("PORT") ? atoi(getenv("PORT")) : 8117);
-    uint32_t max_ctx       = getenv("MIMO9B_MAX_CTX")    ? (uint32_t)atoi(getenv("MIMO9B_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 32768u);
+    uint32_t max_ctx       = getenv("MIMO9B_MAX_CTX")    ? (uint32_t)atoi(getenv("MIMO9B_MAX_CTX")) : (getenv("MAX_CTX") ? (uint32_t)atoi(getenv("MAX_CTX")) : 262144u);
     uint32_t slots         = getenv("MIMO9B_SLOTS")      ? (uint32_t)atoi(getenv("MIMO9B_SLOTS"))   : (uint32_t)Mimo9BEngine::MAX_SLOTS;
     std::string shader_path;
     std::string repo_dir = ".";
@@ -2094,11 +2310,17 @@ int main(int argc, char** argv) {
     NativeEngineWorker worker;
     worker.start(&eng, slots);
 
+    // Lazy multimodal sidecar client (0ms boot, 0 GiB RSS on text-only workloads!)
+    mm_sidecar::Config mm_cfg;
+    mm_cfg.model_dir = model_dir;
+    mm_sidecar::Client mm_client(mm_cfg);
+
     ServerCtx sc;
     sc.eng = &eng;
     sc.worker = &worker;
     sc.detok = &detok;
     sc.tok_client = &tok_client;
+    sc.mm_client = &mm_client;
     sc.model_name = model_name;
 
     int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -2130,6 +2352,7 @@ int main(int argc, char** argv) {
     }
 
     worker.shutdown();
+    mm_client.stop();
     tok_client.stop();
     return 0;
 }

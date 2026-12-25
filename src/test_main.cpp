@@ -28,7 +28,7 @@ int main(int argc, char** argv) {
         else dbg.push_back(std::atoi(argv[i]));
     }
     Mimo9BEngine eng;
-    if (!eng.init(model_dir, "metal/kernels_mimo9b.metal", (do_profile || do_parity || do_prof_r10 || do_ab_pf) ? dflash_dir : "", 32768)) return 1;
+    if (!eng.init(model_dir, "metal/kernels_mimo9b.metal", (do_profile || do_parity || do_prof_r10 || do_ab_pf) ? dflash_dir : "", 262144)) return 1;
 
     if (do_ab_pf) {
         auto time_gpu = [&](int iters, auto fn) -> double {
@@ -44,6 +44,10 @@ int main(int argc, char** argv) {
         };
 
         printf("\n=== R10 A/B 1: VERIFY & DFLASH B=64..128 (Half-NAX gy=2 + Shared-KV GQA-4 + 3D Ragged) ===\n");
+        {
+            std::vector<KvPageCopy> cc;
+            for (uint32_t s = 0; s < 64; ++s) { eng.slots_[s].active = true; eng.kv_ensure_writable(s, 0, 512, cc); }
+        }
         int32_t* ti = (int32_t*)eng.sc_tok_ids.cpu_ptr;
         int32_t* si = (int32_t*)eng.sc_slot_ids.cpu_ptr;
         uint32_t* pi = (uint32_t*)eng.sc_pos_ids.cpu_ptr;
@@ -70,15 +74,19 @@ int main(int argc, char** argv) {
         }
 
         printf("\n=== R10 A/B 2: FA PREFILL (M=4096) R9 vs 16.000 KiB 4-SG ===\n");
-        uint32_t slot_stride = Mimo9BConfig::FA_KV_HEADS * eng.max_ctx_ * Mimo9BConfig::FA_HEAD_DIM;
+        {
+            std::vector<KvPageCopy> cc;
+            eng.kv_ensure_writable(0, 0, 16384, cc);
+        }
         for (uint32_t sp : {0u, 4096u, 12288u}) {
-            struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap{
-                4096u, sp, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_ctx_, slot_stride, 0.0625f, 0u, {}};
+            struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, _pad0; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap{
+                4096u, sp, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_pages_per_slot_, 0u, 0.0625f, 0u, {}};
             double t_r9 = time_gpu(3, [&]{
                 mm_enc_set_pipeline(eng.ctx_, eng.p_fa_pf_gqa32_bk128);
                 mm_argtable_set_addr(eng.at_, 0, eng.sc_fa_q.gpu_addr); mm_argtable_set_addr(eng.at_, 1, eng.sc_fa_gate.gpu_addr);
                 mm_argtable_set_addr(eng.at_, 2, eng.kv_fa_k[0].gpu_addr); mm_argtable_set_addr(eng.at_, 3, eng.kv_fa_v[0].gpu_addr);
                 mm_argtable_set_addr(eng.at_, 4, eng.sc_attn_out.gpu_addr); mm_argtable_set_addr(eng.at_, 5, mm_push_constants(eng.ctx_, &ap, sizeof(ap)));
+                mm_argtable_set_addr(eng.at_, 6, eng.sc_fa_page_table.gpu_addr);
                 mm_enc_set_argtable(eng.ctx_, eng.at_);
                 mm_enc_dispatch_tg(eng.ctx_, Mimo9BConfig::FA_KV_HEADS, (4096u + 7u) >> 3, 1, 128, 1, 1);
             });
@@ -87,6 +95,7 @@ int main(int argc, char** argv) {
                 mm_argtable_set_addr(eng.at_, 0, eng.sc_fa_q.gpu_addr); mm_argtable_set_addr(eng.at_, 1, eng.sc_fa_gate.gpu_addr);
                 mm_argtable_set_addr(eng.at_, 2, eng.kv_fa_k[0].gpu_addr); mm_argtable_set_addr(eng.at_, 3, eng.kv_fa_v[0].gpu_addr);
                 mm_argtable_set_addr(eng.at_, 4, eng.sc_attn_out.gpu_addr); mm_argtable_set_addr(eng.at_, 5, mm_push_constants(eng.ctx_, &ap, sizeof(ap)));
+                mm_argtable_set_addr(eng.at_, 6, eng.sc_fa_page_table.gpu_addr);
                 mm_enc_set_argtable(eng.ctx_, eng.at_);
                 mm_enc_dispatch_tg(eng.ctx_, Mimo9BConfig::FA_KV_HEADS, (4096u + 7u) >> 3, 1, 128, 1, 1);
             });
@@ -95,12 +104,13 @@ int main(int argc, char** argv) {
         }
 
         printf("\n=== R10 A/B 3: END-TO-END COLD 4K & 16K PREFILL + WARM EXACT + TAIL-EDIT ===\n");
+        for (uint32_t s = 0; s < 64; ++s) eng.slot_reset(s, false);
         for (uint32_t N : {4096u, 16384u}) {
             std::vector<int32_t> pr(N);
             for (uint32_t i = 0; i < N; ++i) pr[i] = 1000 + (int32_t)(i % 5000);
             pr[N - 10] = 248046; // <|im_end|>
             uint32_t cached = 0; double ms = 0; int32_t ft = 0;
-            eng.prefix_cache_.clear();
+            eng.kv_clear_prefix_cache();
             eng.slot_prefill(0, pr.data(), N, 0.0f, 0, 1.0f, 42, &cached, &ms, &ft);
             printf("  Cold %5u tok: %6.1f ms (%7.1f tok/s) cached=%u ft=%d\n", N, ms, (double)N / (ms * 1e-3), cached, ft);
             eng.slot_save_prefix(0, true);
@@ -138,6 +148,10 @@ int main(int argc, char** argv) {
         const auto& l3 = eng.W_.layers[3];
 
         printf("\n=== R10 DEEP PROFILE: c64 (64x1) vs c32 (32x2) vs B=64 (16x4) ===\n");
+        {
+            std::vector<KvPageCopy> cc;
+            for (uint32_t s = 0; s < 64; ++s) { eng.slots_[s].active = true; eng.kv_ensure_writable(s, 0, 512, cc); }
+        }
         for (auto [ns, tps] : std::vector<std::pair<uint32_t,uint32_t>>{{16,4},{32,2},{64,1}}) {
             uint32_t B = ns * tps;
             for (uint32_t i = 0; i < B; ++i) { ti[i] = 100 + (int32_t)i; si[i] = (int32_t)(i / tps); pi[i] = 256 + (i % tps); }
@@ -177,15 +191,15 @@ int main(int argc, char** argv) {
             mm_argtable_set_addr(eng.at_, 8, gpa); mm_enc_set_argtable(eng.ctx_, eng.at_);
             mm_enc_dispatch_tg(eng.ctx_, 32, 8, 64, 128, 1, 1);
         });
-        uint32_t slot_stride = Mimo9BConfig::FA_KV_HEADS * eng.max_ctx_ * Mimo9BConfig::FA_HEAD_DIM;
-        struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap64{
-            64, 256, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_ctx_, slot_stride, 0.0625f, 0u, {}};
+        struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, _pad0; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap64{
+            64, 256, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_pages_per_slot_, 0u, 0.0625f, 0u, {}};
         double b64_fa = time_gpu(4, [&]{
             mm_enc_set_pipeline(eng.ctx_, eng.p_fa_dec_h16);
             mm_argtable_set_addr(eng.at_, 0, eng.sc_fa_q.gpu_addr); mm_argtable_set_addr(eng.at_, 1, eng.sc_fa_gate.gpu_addr);
             mm_argtable_set_addr(eng.at_, 2, eng.kv_fa_k[0].gpu_addr); mm_argtable_set_addr(eng.at_, 3, eng.kv_fa_v[0].gpu_addr);
             mm_argtable_set_addr(eng.at_, 4, eng.sc_slot_ids.gpu_addr); mm_argtable_set_addr(eng.at_, 5, eng.sc_pos_ids.gpu_addr);
             mm_argtable_set_addr(eng.at_, 6, eng.sc_attn_out.gpu_addr); mm_argtable_set_addr(eng.at_, 7, mm_push_constants(eng.ctx_, &ap64, sizeof(ap64)));
+            mm_argtable_set_addr(eng.at_, 8, eng.sc_fa_page_table.gpu_addr);
             mm_enc_set_argtable(eng.ctx_, eng.at_);
             mm_enc_dispatch_tg(eng.ctx_, Mimo9BConfig::FA_Q_HEADS, 64, 1, 256, 1, 1);
         });
@@ -224,14 +238,19 @@ int main(int argc, char** argv) {
             mm_enc_dispatch_tg(eng.ctx_, Mimo9BConfig::GDN_V_HEADS, 4u, 1, 128, 1, 1);
         });
         printf("  gdn_wy_s1=%.3fms (x24=%.1fms) | gdn_wy_s2=%.3fms (x24=%.1fms)\n", t_wy1, t_wy1*24, t_wy2, t_wy2*24);
+        {
+            std::vector<KvPageCopy> cc;
+            eng.kv_ensure_writable(0, 0, 16384, cc);
+        }
         for (uint32_t sp : {0u, 6144u, 14336u}) {
-            struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap{
-                M, sp, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_ctx_, slot_stride, 0.0625f, 0u, {}};
+            struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, _pad0; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap{
+                M, sp, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_pages_per_slot_, 0u, 0.0625f, 0u, {}};
             double t_fa = time_gpu(3, [&]{
                 mm_enc_set_pipeline(eng.ctx_, eng.p_fa_pf_gqa32_bk128);
                 mm_argtable_set_addr(eng.at_, 0, eng.sc_fa_q.gpu_addr); mm_argtable_set_addr(eng.at_, 1, eng.sc_fa_gate.gpu_addr);
                 mm_argtable_set_addr(eng.at_, 2, eng.kv_fa_k[0].gpu_addr); mm_argtable_set_addr(eng.at_, 3, eng.kv_fa_v[0].gpu_addr);
                 mm_argtable_set_addr(eng.at_, 4, eng.sc_attn_out.gpu_addr); mm_argtable_set_addr(eng.at_, 5, mm_push_constants(eng.ctx_, &ap, sizeof(ap)));
+                mm_argtable_set_addr(eng.at_, 6, eng.sc_fa_page_table.gpu_addr);
                 mm_enc_set_argtable(eng.ctx_, eng.at_);
                 mm_enc_dispatch_tg(eng.ctx_, Mimo9BConfig::FA_KV_HEADS, (M + 7u) >> 3, 1, 128, 1, 1);
             });
@@ -327,6 +346,10 @@ int main(int argc, char** argv) {
 
         // 1. Decode/Verify B=1..64 curve
         printf("\n=== VERIFY LATENCY CURVE (32 layers + logits) ===\n");
+        {
+            std::vector<KvPageCopy> cc;
+            for (uint32_t s = 0; s < 32; ++s) { eng.slots_[s].active = true; eng.kv_ensure_writable(s, 0, 16384, cc); }
+        }
         uint32_t bs_list[] = {1, 2, 4, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64};
         for (uint32_t B : bs_list) {
             int32_t* ti = (int32_t*)eng.sc_tok_ids.cpu_ptr;
@@ -459,9 +482,8 @@ int main(int argc, char** argv) {
             mm_enc_dispatch_tg(eng.ctx_, 32, 8, 1, 128, 1, 1);
         });
         double t_fa_pf = time_gpu(3, [&]{
-            uint32_t slot_stride = Mimo9BConfig::FA_KV_HEADS * eng.max_ctx_ * Mimo9BConfig::FA_HEAD_DIM;
-            struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_ctx, slot_stride; float scale; } ap{
-                M, 0, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_ctx_, slot_stride, 0.0625f};
+            struct { uint32_t B, start_pos, slot, q_heads, kv_heads, max_pages, _pad0; float scale; uint32_t tree_base_pos; uint32_t tree_mask_p[8]; } ap{
+                M, 0, 0, Mimo9BConfig::FA_Q_HEADS, Mimo9BConfig::FA_KV_HEADS, eng.max_pages_per_slot_, 0u, 0.0625f, 0u, {}};
             mm_enc_set_pipeline(eng.ctx_, eng.p_fa_pf_nax);
             mm_argtable_set_addr(eng.at_, 0, eng.sc_fa_q.gpu_addr);
             mm_argtable_set_addr(eng.at_, 1, eng.sc_fa_gate.gpu_addr);
@@ -469,6 +491,7 @@ int main(int argc, char** argv) {
             mm_argtable_set_addr(eng.at_, 3, eng.kv_fa_v[0].gpu_addr);
             mm_argtable_set_addr(eng.at_, 4, eng.sc_attn_out.gpu_addr);
             mm_argtable_set_addr(eng.at_, 5, mm_push_constants(eng.ctx_, &ap, sizeof(ap)));
+            mm_argtable_set_addr(eng.at_, 6, eng.sc_fa_page_table.gpu_addr);
             mm_enc_set_argtable(eng.ctx_, eng.at_);
             mm_enc_dispatch_tg(eng.ctx_, Mimo9BConfig::FA_Q_HEADS, (M + 31u) >> 5, 1, 128, 1, 1);
         });

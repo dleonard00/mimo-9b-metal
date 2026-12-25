@@ -2,69 +2,65 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
-A custom bare-metal C++ and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **`MiMo-V2.6-Distill-Qwen-9B-4bit`**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the 32-layer dense 9B hybrid model (combining linear Gated DeltaNet layers and full attention in 4-bit Apple MLX quantization) paired with lossless **DFlash** (a lightweight block-diffusion draft model predicting 16 tokens ahead), a 4-branch speculative tree verifier, and GPU-resident prefix caching inside **8.7 GB** of memory.
+A custom bare-metal C++20 and Apple Metal 4.1 (Apple's low-level GPU programming interface) inference engine and native HTTP server for **`MiMo-V2.6-Distill-Qwen-9B-4bit`**, specifically optimized for a **single Apple M5 Ultra Mac Studio (512 GB unified memory)**. It runs the 32-layer dense 9B hybrid model (24 linear Gated DeltaNet layers and 8 full-attention layers in 4-bit Apple MLX quantization) at its full native **262,144-token (256K) context window** with **Qwen-VL 3D M-RoPE multi-image vision**, paired with lossless **DFlash** block-16 speculative decoding, a 4-branch speculative tree verifier, and copy-on-write paged KV prefix caching.
 
 ## Performance at a Glance
 
 ![MiMo-V2.6-Distill-Qwen-9B Performance Comparison](docs/performance.svg)
 
-All benchmarks were measured end-to-end over the live HTTP server with 100% verified uncorrupted 4-bit MLX weights on a single Apple M5 Ultra Mac Studio (512 GB unified memory) and zero swap usage:
+All benchmarks were measured end-to-end over the live HTTP server with 100% verified uncorrupted 4-bit MLX weights on a single Apple M5 Ultra Mac Studio (512 GB unified memory) and **0.00 MB swap**:
 
-| Workload | Earlier Verified Engine | This Engine | Improvement |
+| Workload | Prior 32K Release | Current 256K + Vision Engine | Retention / Result |
 | --- | ---: | ---: | --- |
-| **Single-User Speed (temperature 0.0)** | 388.2 med / 608.0 peak | **386.9 median / 625.2 peak tokens/s** | **+2.8% peak speed (100% exact)** |
-| **Single-User Speed (temperature 0.6)** | 358.8 med / 510.2 peak | **339.9 median / 489.4 peak tokens/s** | **Bit-exact GPU Top-K sampling** |
-| **Thinking Mode Decode** | 544.2 tokens/s | **583.5 tokens/s** | **+7.2% faster** |
-| **Code & Verbatim File Editing (512 tokens)** | 1,156.5 tokens/s | **1,987.3 tokens/s** | **1.7x faster (+72%, 100% exact)** |
-| **16 Simultaneous Users (temperature 0.0 / 0.6)** | 1,305.6 / 1,265.5 end-to-end | **1,545.0 / 1,373.1 end-to-end (2,128.6 / 1,871.7 combined)** | **+18% / +8.5% faster; -20% latency** |
-| **32 Simultaneous Users (temperature 0.0 / 0.6)** | 1,863.4 / 1,862.1 end-to-end | **2,065.7 / 1,956.3 end-to-end (2,448.1 / 2,391.0 combined)** | **+11% / +5.1% faster; -20% latency** |
-| **64 Simultaneous Users (temperature 0.0 / 0.6)** | 2,445.5 / 2,257.8 end-to-end | **2,533.1 / 2,494.5 end-to-end (2,842.6 / 2,790.3 combined)** | **+10.5% at temp 0.6; -38% latency** |
-| **Long-Prompt Reading (4K / 8K / 16K Cold)** | 6,518.6 / n/a *(not measured in prior release)* / 6,304.1 tokens/s | **6,643.1 / 6,527.3 / 6,441.8 tokens/s** | **3/3 cold 16K Needle recall pass** |
-| **Exact Repeat / Tail-Edit Latency (4K)** | 2.8 ms / ~350 ms | **0.48–1.4 ms / 35.2 ms** *(16K exact: 0.48 ms)* | **Up to 5.8x exact / 10x tail-edit** |
-| **Cold Start / Peak Memory Usage** | 1.86 s / 8.62 GB | **1.90–2.14 s / 8.72 GB (0 MB swap)** | **64 slots; zero GPU errors** |
+| **Single-User Decode (T=0.0, paired A/B)** | 386.0 tokens/s | **385.2 tokens/s** *(625.2 peak; 128/128 exact)* | **99.8% retention (0 regression)** |
+| **4 Simultaneous Users (T=0.0)** | 688.0 agg tokens/s | **689.7 agg tokens/s** | **100.2%** |
+| **16 Simultaneous Users (T=0.0)** | 1,580.4 agg tokens/s | **1,602.2 agg tokens/s** | **101.4%** |
+| **64 Simultaneous Users (T=0.0)** | 2,661.3 agg tokens/s | **2,643.3 agg tokens/s** | **99.3%** |
+| **4K / 16K Cold Prefill** | 6,756.6 / 8,342.9 tokens/s | **6,667.2 / 8,338.9 tokens/s** | **98.7% / 100.0%** |
+| **16K Warm Exact-Repeat Latency** | 0.79 ms | **0.31 ms** *(4K: 0.48 ms)* | **2.5x faster (zero-copy CoW)** |
+| **Full Native 256K Context (255.6K Needle)** | 32K limit | **PASS @ 3,185.1 tokens/s prefill** *(15 SSE keepalives)* | **8x context expansion** |
+| **Multi-Image Vision (1-img & 10-img)** | Text-only | **10/10 exact image & 7/7 color recall (2.86 s)** | **OpenAI + Anthropic verified** |
+| **Cold Start / Memory Footprint** | 2.54 s / 10.14 GiB | **1.76 s / 10.25 GiB cold, 14.58 GiB peak RSS** *(+~8 GiB GPU KV)* | **-31% boot; 0.00 MB swap** |
 
-*Stock `mlx-serve` reference on the same machine: **207.6 tokens/s** single-user T=0 (`227.4` T=0.6), **283.5 tokens/s** thinking, **628.5 tokens/s** file editing, **951.3 end-to-end / 2,261.6 combined** at 64 users, and **6,085 / 5,868 / 5,150 tokens/s** cold 4K/8K/16K prompt reading (`28.1 / 39.5 / 61.6 ms` exact repeat) — making `mimo-9b-metal` **1.9x** faster single-user, **3.2x** faster editing, **2.7x** faster 64-user end-to-end, and **+25%** faster 16K cold prefill.*
+*Additional verified capabilities on the live HTTP server: **583.5 tokens/s** thinking-mode decode, **1,987.3 tokens/s** verbatim code/file editing (escalating prompt-lookup decoding), structured OpenAI `tool_calls`, `enable_thinking=true/false` toggling, and HTTP `400 context_length_exceeded` guards above 262,144 tokens. Compared to stock `mlx-serve` on the same machine, `mimo-9b-metal` is **1.9x** faster single-user, **3.2x** faster editing, and **2.7x** faster at 64 concurrent users.*
 
 ## What This Engine Accomplishes
 
-- **Blazing Fast 9B Generation & Nearly 2,000 Tokens/s File Editing:** Generates **386.9 tokens/s** median (**625.2 tokens/s** peak) for a single user, **583.5 tokens/s** in thinking mode, and **1,987.3 tokens/s** on verbatim multi-class file edits with **100% mathematically lossless** output verified against stock Apple MLX.
-- **Near-Hardware-Ceiling 64-User Throughput:** Serves **64 simultaneous users** at **2,533.1 tokens/s** end-to-end (**2,842.6 tokens/s** combined — over **99%** of the model's linear-attention memory-bandwidth ceiling) inside **8.72 GB** of unified memory with **0 MB swap** and **zero GPU errors**.
-- **Sub-Millisecond Repeat Prompts & 10x Faster Edits:** Answers repeated 4K and 16K prompts in **0.48 ms**, processes small tail edits in **35.2 ms** (4K) or **71.1 ms** (16K), and reads cold 16K inputs at **6,441.8 tokens/s** with 3/3 Needle-in-a-Haystack recall.
-- **Native C++ Server with Automatic Fallback:** Boots in ~2 seconds with runtime Metal 4.1 compilation (no Xcode required), automatically falls back to the model's built-in Multi-Token Prediction head if external DFlash weights are omitted, and exposes OpenAI (`/v1/chat/completions`, `/v1/completions`) and Anthropic (`/v1/messages`) streaming and non-streaming APIs.
+- **Full Native 262,144-Token (256K) Context Without Memory Bloat:** A lazy, copy-on-write **Paged Full-Attention KV Pool** (256-token pages, 1,048,576-token virtual pool with 0 GiB upfront page faults) expands context 8x from 32K to **262,144** while cutting cold boot time to **1.76 s**. A **255,639-token Needle-in-a-Haystack** test passes with exact recall at **3,185.1 tokens/s** prefill, streaming SSE keepalives every 5 seconds, **10.25 GiB** cold / **14.58 GiB** peak host RSS (+~8 GiB GPU KV), and **0.00 MB swap**.
+- **Qwen-VL 3D M-RoPE Multi-Image Vision at Zero Text-Only Cost:** Restores native vision understanding (`image_url` on OpenAI `/v1/chat/completions` and `image` on Anthropic `/v1/messages`) via a vendored, persistent lazy MLX sidecar (`mm_sidecar/`). Text-only workloads never spawn the sidecar (**+0 ms boot, +0 GiB cold RSS, 0% decode overhead**), while multimodal prompts run exact **3D interleaved M-RoPE** prefill (`mrope_section=[11, 11, 10]`) and pass single-image and **10-image** accuracy checks cleanly.
+- **Zero Short-Context Regression & Near-Ceiling Concurrency:** Preserves **99.8%** single-user speed (**385.2 tokens/s**, `128/128` exact DFlash parity) and **99.3–101.4%** concurrent throughput across 4 to 64 simultaneous users (**2,643.3 tokens/s** at `c64`), while improving warm 16K repeat latency **2.5x** (`0.31 ms`).
+- **Native C++20 Server with Full API Parity:** Compiles Metal 4.1 shaders at runtime (no Xcode required), automatically falls back to the model's built-in Multi-Token Prediction head if DFlash weights are omitted, and serves OpenAI (`/v1/chat/completions`, `/v1/completions`) and Anthropic (`/v1/messages`) streaming and non-streaming APIs with verified tool calling and reasoning controls.
 
 ## How We Achieved These Improvements
 
-- **Single-Pass Matrix-Accelerated 4-Bit Kernels & Escalating Prompt Lookup:** Bank-conflict-free 128-row Apple M5 half-precision matrix kernels read 4-bit weights once per wide batch and fuse activation math in place, pairing with escalating prompt-lookup decoding (up to 127 matching tokens verified in one GPU pass) to jump verbatim file editing to **1,987.3 tokens/s**.
-- **Single-Chunk 4K Prefill & Zero-Bubble GPU Chaining:** Expanding the prefill chunk limit to 4,224 tokens lets a full 4K prompt execute in a single command buffer (reading weights once instead of three times), while Metal 4 GPU event chaining overlaps 16K chunks with zero CPU-GPU bubbles and captures inline mid-chunk checkpoints for **35.2 ms** tail edits.
-- **4-Branch Speculative Trees & Adaptive 64-User Scheduling:** At low concurrency, a cost-aware Bayes pruner drives 4-branch speculative DFlash trees for maximum single-user speed. Above 32 simultaneous users, adaptive scheduling automatically bypasses speculative overhead to run GPU-Top-K batched decoding right up against the M5 Ultra's memory-bandwidth limit, aided by shared-memory grouped attention and single-dispatch ragged state updates.
-- **Zero-Cost Repeat Caching, Parallel Tokenization & Weight-Integrity Guards:** A parallel 4-worker tokenizer pool with two-level paragraph prefix caching and deferred post-first-token GPU restoration brings exact-repeat latency down to **0.48 ms**. Monotonic arena page-touch guards ensure every loaded 4-bit weight stays bit-for-bit intact against stock Apple MLX.
+- **Lazy Paged CoW KV Pool & Q0.64 High-Precision RoPE:** Paging the 8 full-attention layers into 256-token blocks aligns directly with `BK=128/64/8` Metal NAX tiles, allowing full prefix pages to be shared zero-copy across snapshots and live continuations (with two-tier LRU eviction and admission backpressure). Replacing naive FP32 phase arithmetic with Q0.64 constant tables eliminates RoPE drift up to 262,144 tokens (`< 3.7e-7` max error), and 19-bit DFlash context packing prevents ring overflow past 262K.
+- **3D Interleaved M-RoPE Prefill + Zero-Overhead Decode Offset:** Multimodal prompts bypass text-only prefix caching and scatter BF16 vision embeddings into a dedicated `fa_qkv_norm_mrope3d_kv_write` prefill kernel driven by exact `[3, seq_len]` 3D positions. Decode stays on the untouched text kernel, applying per-slot `mrope_delta` only when active so lossless DFlash block-16 and 4-branch speculative tree verification work seamlessly after vision prefill.
+- **Single-Pass Matrix-Accelerated 4-Bit Kernels & Adaptive 64-User Scheduling:** Bank-conflict-free 128-row Apple M5 half-precision matrix kernels, escalating prompt-lookup decoding (up to 127 tokens/pass), single-chunk 4K prefill with zero-bubble Metal 4 event chaining, and adaptive speculative bypass above 32 simultaneous users keep every workload close to hardware limits.
+- **Production Hardening for 256K & Multi-Image Payloads:** A 256 MiB HTTP body limit (with HTTP `413`), strict HTTP `400` context-length validation, bounded C++ and Python tokenizer LRU caches (preventing RAM bloat on 256K prompts), and 5-second SSE keepalives keep long-context and multi-image sessions rock-solid.
 
-## Quality & Accuracy (gBench)
+## Quality & Accuracy
 
-Evaluated end-to-end over the live HTTP server with `gBench` (`--eval-limit 10`):
-
-- **Golden Set Gate:** **PASS 14/14** (100% pass across deterministic sanity, chat-template leak checks, structured JSON, and tool calling).
-- **Tier 2 Benchmark Suite (`8/8` text suites):** **46.9%** raw overall → **47.9%** nuanced adjusted overall (**+1.0 pt** after spirit-of-the-test formatting audit; non-capped average **47.6%**, with thinking-budget capping noted on `MMLU-Redux`).
-- **Standout Suites:** `SEAL-Tools` **91.7%**, `GSM8K` **80.0%**, `Multilingual MMLU` **70.0%**.
-- **Tool Calling & Chat Templates:** Structured OpenAI `tool_calls` (streaming and non-streaming) and `role: "tool"` / chat-template handling are verified live over HTTP.
+- **Exact Engine Parity (`mimo9b-test --parity`):** `AR == DFlash` **128/128**, `AR == 8-Gram` **64/64**, `GPU Top-K == CPU Top-K` **64/64** (`max_diff = 0.00000000`).
+- **Long-Context, Vision, Tool Calling & Reasoning:** Verified live over HTTP — **255.6K Needle PASS**, **1-image OpenAI & Anthropic PASS**, **10-image OpenAI PASS** (exact 10-image count, 3 photos + 7/7 colors), OpenAI `tool_calls` **PASS**, and `enable_thinking=true/false` **PASS**.
+- **gBench Evaluation (`--eval-limit 10`):** Golden Set **14/14 PASS**; Tier 2 (`8/8` text suites) **46.9%** raw → **47.9%** adjusted (`SEAL-Tools` **91.7%**, `GSM8K` **80.0%**, `Multilingual MMLU` **70.0%**).
 
 ## Development Methodology
 
-This engine was built and tuned using **AI coding-agent skills** — reusable Markdown playbooks that guide an AI coding assistant through a disciplined engineering workflow rather than guesswork. Specifically, we combined two open-source skills:
+This engine was built and tuned using **AI coding-agent skills** — reusable Markdown playbooks that guide an AI coding assistant through a disciplined engineering workflow rather than guesswork:
 
 - **[Inference Optimisation Skill](https://github.com/sybil-solutions/inference-optimisation-skill):** Derives theoretical hardware bandwidth ceilings first, locks exact parity against stock Apple MLX, gates every kernel change with noise-controlled A/B tests, and validates full-context stability over live HTTP.
-- **[Move 37 Skill](https://github.com/DannyMac180/skills/tree/main/move-37)** *(inspired by [Attention Heads](https://www.attentionheads.ai/move-37))*: Prompts the workflow to step back once incremental tuning plateaus and design structural breakthroughs — including 4-branch speculative trees, adaptive speculative bypass at 64 users, inline mid-chunk linear-attention checkpoints, and zero-bubble Metal 4 command-buffer chaining.
+- **[Move 37 Skill](https://github.com/DannyMac180/skills/tree/main/move-37)** *(inspired by [Attention Heads](https://www.attentionheads.ai/move-37))*: Prompts structural breakthroughs once incremental tuning plateaus — including 4-branch speculative trees, adaptive 64-user scheduling, zero-copy paged CoW KV sharing, and zero-bubble Metal 4 command-buffer chaining.
 
 ## Getting Started
 
 ### Hardware Requirements
 
 - **Machine:** Single **Apple M5 Ultra Mac Studio (512 GB unified memory, 80-core GPU, 991 GB/s memory bandwidth)**.
-- **Operating System & Tools:** **macOS 26.2+ / 27+**, Xcode Command Line Tools (C++20 and Metal 4.1 runtime compiler), and [`uv`](https://docs.astral.sh/uv/) for an isolated Python 3.12+ environment.
+- **Operating System & Tools:** **macOS 26.2+ / 27+**, Xcode Command Line Tools (C++20 and Metal 4.1 runtime compiler), and [`uv`](https://docs.astral.sh/uv/) for isolated Python 3.12+ environments.
 
 ### Download Weights
 
-This repository contains engine code only. Download the 4-bit target weights and optional DFlash speculative drafter (if omitted, the engine automatically falls back to the target model's built-in 4-bit Multi-Token Prediction head):
+This repository contains engine code only. Download the 4-bit target weights and optional DFlash speculative drafter (if omitted, the engine automatically falls back to the built-in 4-bit Multi-Token Prediction head):
 
 ```bash
 # 1. Target 4-bit model (~5.5 GB on disk)
@@ -79,14 +75,17 @@ hf download z-lab/Qwen3.5-9B-DFlash \
 ### Build & Run
 
 ```bash
-# 1. Build the native engine, HTTP server, shared library, and test binary
+# 1. Build the standalone native engine, HTTP server, shared library, and test binary
 make -j8
 
-# 2. Create an isolated Python environment with uv
+# 2. Create the isolated Python environment for the prompt tokenizer
 uv venv .venv
 uv pip install -e .
 
-# 3. Start the background server (default port 8117)
+# 3. Optional: Install the lazy MLX vision sidecar environment (only needed for image_url / vision)
+(cd mm_sidecar && uv sync)
+
+# 4. Start the background server (default port 8117, default context 262,144)
 ./start.sh start \
   --model-dir "$HOME/models/ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit" \
   --draft-dir "$HOME/models/z-lab/Qwen3.5-9B-DFlash" \
@@ -99,9 +98,9 @@ uv pip install -e .
 ./start.sh restart
 ```
 
-### Quick API Test
+### Quick API Tests
 
-**OpenAI Chat Completions (`/v1/chat/completions`):**
+**OpenAI Chat Completions (`/v1/chat/completions` — text & multi-image vision):**
 
 ```bash
 curl -s http://127.0.0.1:8117/v1/chat/completions \
@@ -115,7 +114,7 @@ curl -s http://127.0.0.1:8117/v1/chat/completions \
   }'
 ```
 
-**Anthropic Messages (`/v1/messages`):**
+**Anthropic Messages (`/v1/messages` — text & base64 image):**
 
 ```bash
 curl -s http://127.0.0.1:8117/v1/messages \
